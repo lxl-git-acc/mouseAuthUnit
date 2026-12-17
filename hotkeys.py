@@ -100,7 +100,7 @@ def probe_hotkey(hotkey: str) -> str | None:
 @dataclass(frozen=True)
 class _Press:
     suppress: bool
-    triggered: bool
+    command: str | None
     expires: float
 
 
@@ -123,6 +123,7 @@ class HotkeyManager:
     ) -> None:
         self._on_trigger = on_trigger
         self._on_capture = on_capture
+        self.on_release: Callable[[str], None] | None = None
         self._lock = threading.Lock()
         self._bindings: dict[str, str] = {}
         self._primaries: set[str] = set()
@@ -214,12 +215,13 @@ class HotkeyManager:
         with self._lock:
             self._capturing = False
 
-    def released(self) -> bool:
-        """Wait for the trigger and all physical modifiers before starting."""
+    def released(self, command: str | None = None) -> bool:
+        """Other held shortcuts (such as push-to-talk) must not block this one."""
         with self._lock:
             now = time.monotonic()
             return not self._modifiers and not any(
-                press.triggered and press.expires > now for press in self._down.values()
+                press.command and (command is None or press.command == command)
+                and press.expires > now for press in self._down.values()
             )
 
     def _keyboard_filter(self, msg, data) -> bool:
@@ -241,22 +243,30 @@ class HotkeyManager:
 
     def _process(self, vk: int, down: bool) -> bool:
         """Return whether this one physical event should be suppressed."""
+        if not down:
+            with self._lock:
+                if vk in _MODIFIERS:
+                    self._modifiers.discard(vk)
+                    previous = None
+                else:
+                    key = _KEYS.get(0x13 if vk == 0x03 else vk)
+                    previous = self._down.pop(key, None)
+                    if previous is None:
+                        return False
+            # Keep the command from key-down even if the bindings have changed.
+            # A modifier release can also unblock a pending chord.
+            if self.on_release and (previous is None or previous.command):
+                self.on_release(previous.command if previous else "")
+            return bool(previous and previous.suppress)
         with self._lock:
             if vk in _MODIFIERS:
-                if down:
-                    self._modifiers.add(vk)
-                else:
-                    self._modifiers.discard(vk)
+                self._modifiers.add(vk)
                 return False
 
             # Ctrl+Pause may arrive as VK_CANCEL (Break).
             key = _KEYS.get(0x13 if vk == 0x03 else vk)
             if not key:
                 return False
-            if not down:
-                previous = self._down.pop(key, None)
-                return previous is not None and previous.suppress
-
             previous = self._down.get(key)
             if previous and previous.expires > time.monotonic():
                 return previous.suppress
@@ -281,7 +291,7 @@ class HotkeyManager:
             suppress = capture or (command is not None and self._exclusive)
             # Some keyboards never produce a Pause release.
             expires = time.monotonic() + 0.15 if key == "Pause" else float("inf")
-            self._down[key] = _Press(suppress, command is not None, expires)
+            self._down[key] = _Press(suppress, command, expires)
 
         if capture:
             if "Win" in modifiers:

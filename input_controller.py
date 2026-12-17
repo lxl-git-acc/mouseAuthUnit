@@ -1,4 +1,4 @@
-"""Input emission and ownership of keys held by the macro."""
+"""Input emission and shared ownership of keys held by macros and mappings."""
 from __future__ import annotations
 
 import threading
@@ -14,7 +14,8 @@ class InputController:
     def __init__(self) -> None:
         self.keyboard = keyboard.Controller()
         self.mouse = mouse.Controller()
-        self._held_keys: dict[str, object] = {}
+        # None represents the sequence, each mapping has its own trigger ID.
+        self._held_keys: dict[object, set[str | None]] = {}
         self._held_lock = threading.RLock()
 
     @staticmethod
@@ -31,59 +32,74 @@ class InputController:
             self.mouse.click(getattr(mouse.Button, str(action.value)), 1)
             return
         if action.kind == "text":
-            self.keyboard.type(str(action.value))
+            with self._held_lock:
+                # type() sends key-up internally. It must never release a key
+                # still owned by a mapping or type under its modifier chord.
+                if any(owners - {None} for owners in self._held_keys.values()):
+                    raise RuntimeError("请先松开按住映射，再执行文本输入。")
+                self.keyboard.type(str(action.value))
             return
-        if action.kind == "hold":
-            self._hold(str(action.value).split("+"))
-            return
-        if action.kind == "key":
-            self._tap(str(action.value).split("+"))
+        if action.kind in {"hold", "key"}:
+            self._press(None, str(action.value), tap=action.kind == "key")
             return
         raise RuntimeError(f"未知动作类型：{action.kind}")
 
-    def _hold(self, names: list[str]) -> None:
-        newly_pressed: list[tuple[str, object]] = []
+    def press_mapping(self, owner: str, value: str) -> None:
+        self._press(owner, value)
+
+    def _press(self, owner: str | None, value: str, *, tap: bool = False) -> None:
+        acquired = []
         with self._held_lock:
             try:
-                for name in names:
-                    if name in self._held_keys:
-                        continue
+                for name in value.split("+"):
                     key = self._key(name)
-                    self.keyboard.press(key)
-                    self._held_keys[name] = key
-                    newly_pressed.append((name, key))
+                    if key not in self._held_keys:
+                        self.keyboard.press(key)
+                        self._held_keys[key] = set()
+                    owners = self._held_keys[key]
+                    if owner not in owners:
+                        owners.add(owner)
+                        acquired.append(key)
             except Exception:
-                for name, key in reversed(newly_pressed):
+                self._release(owner, acquired)
+                raise
+            if tap:
+                self._release(owner, acquired)
+
+    def _release(self, owner: str | None, keys: list[object] | None = None,
+                 *, all_mappings: bool = False) -> None:
+        """Release in reverse order, retaining failed keys for later cleanup."""
+        with self._held_lock:
+            pending = []
+            for key in reversed(list(self._held_keys) if keys is None else keys):
+                owners = self._held_keys[key]
+                remaining = owners & {None} if all_mappings else owners - {owner}
+                if remaining:
+                    self._held_keys[key] = remaining
+                else:
+                    pending.append(key)
+
+            # Always attempt the other keys before retrying a failed key-up.
+            for _ in range(2):
+                failed = []
+                for key in pending:
                     try:
                         self.keyboard.release(key)
                     except Exception:
-                        pass
-                    finally:
-                        self._held_keys.pop(name, None)
-                raise
+                        failed.append(key)
+                    else:
+                        del self._held_keys[key]
+                if not failed:
+                    return
+                pending = failed
+            raise RuntimeError("无法释放按键：" + "、".join(map(str, pending)))
 
-    def _tap(self, names: list[str]) -> None:
-        pressed: list[object] = []
-        with self._held_lock:
-            try:
-                for name in names:
-                    if name in self._held_keys:
-                        continue
-                    key = self._key(name)
-                    self.keyboard.press(key)
-                    pressed.append(key)
-            finally:
-                for key in reversed(pressed):
-                    self.keyboard.release(key)
+    def release_mapping(self, owner: str) -> None:
+        self._release(owner)
+
+    def release_mappings(self) -> None:
+        self._release(None, all_mappings=True)
 
     def release_all(self) -> None:
-        """Release every held key; safe to call more than once."""
-
-        with self._held_lock:
-            held = list(self._held_keys.values())
-            self._held_keys.clear()
-            for key in reversed(held):
-                try:
-                    self.keyboard.release(key)
-                except Exception:
-                    pass
+        """Release sequence keys without dropping a still-held mapping."""
+        self._release(None)

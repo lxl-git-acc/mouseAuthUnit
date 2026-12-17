@@ -12,8 +12,9 @@ from hotkeys import normalize_hotkey
 from macro_core import Action, parse_sequence
 
 
-CONFIG_VERSION = 3
+CONFIG_VERSION = 4
 THEMES = ("system", "light", "dark")
+MODES = {"once": "单次执行", "repeat": "按住执行", "hold": "按住映射", "toggle": "开关循环"}
 
 
 @dataclass
@@ -22,6 +23,7 @@ class Profile:
     hotkey: str = ""
     interval_ms: int = 200
     sequence: str = "mouse:left"
+    mode: str = "toggle"
 
 
 @dataclass
@@ -35,6 +37,12 @@ class Settings:
     click_toggle: bool = False
     theme: str = "system"
     load_warning: str = field(default="", compare=False, repr=False)
+    ball_size: int = 68
+    ball_opacity: int = 100
+    ball_locked: bool = False
+    ball_passthrough: bool = False
+    ball_minimal: bool = False
+    sound: bool = False
 
 
 def default_settings() -> Settings:
@@ -117,11 +125,12 @@ def _action_key(name: str) -> str:
     return name.replace("_", "").lower()
 
 
-def _check_actions(actions: list[Action], reserved: dict[str, list[tuple[set[str], str]]]) -> None:
+def _check_actions(actions: list[Action], reserved: dict[str, list[tuple[set[str], str]]],
+                   looping: bool) -> None:
     # Holds are never released within a loop. The second pass covers holds at
     # the end of a sequence affecting actions at the beginning of the next.
     held: set[str] = set()
-    for _ in range(2):
+    for _ in range(2 if looping else 1):
         for index, action in enumerate(actions, 1):
             if action.kind not in {"key", "hold"}:
                 continue
@@ -136,20 +145,45 @@ def _check_actions(actions: list[Action], reserved: dict[str, list[tuple[set[str
             break
 
 
+def _validate_preferences(settings: Settings) -> None:
+    if settings.theme not in THEMES or not all(
+        isinstance(flag, bool) for flag in (
+            settings.exclusive, settings.click_toggle, settings.ball_locked,
+            settings.ball_passthrough, settings.ball_minimal, settings.sound,
+        )
+    ):
+        raise ValueError("配置中的界面主题或开关设置无效。")
+    if type(settings.ball_size) is not int or not 36 <= settings.ball_size <= 96:
+        raise ValueError("悬浮球大小应为 36 到 96 像素。")
+    if type(settings.ball_opacity) is not int or not 30 <= settings.ball_opacity <= 100:
+        raise ValueError("悬浮球不透明度应为 30% 到 100%。")
+    if settings.ball_passthrough and not normalize_hotkey(settings.float_key):
+        raise ValueError("开启鼠标穿透前，请设置收起或展开主窗口的热键。")
+
+
 def validate(settings: Settings) -> dict[str, tuple[list[Action], int]]:
     reserved: dict[str, list[tuple[set[str], str]]] = {}
-    for key in bindings(settings).values():
+    bound = bindings(settings)
+    for key in bound.values():
         *modifiers, main = key.lower().split("+")
         reserved.setdefault(main, []).append((set(modifiers), key))
-    if settings.theme not in THEMES:
-        raise ValueError("界面主题无效。")
+    _validate_preferences(settings)
     validated = {}
     for profile in settings.profiles:
         try:
             if type(profile.interval_ms) is not int or not 0 <= profile.interval_ms <= 3_600_000:
                 raise ValueError("动作间隔必须是 0 到 3600000 之间的整数（毫秒）。")
+            if not isinstance(profile.mode, str) or profile.mode not in MODES:
+                raise ValueError("执行模式无效。")
             actions = parse_sequence(profile.sequence)
-            _check_actions(actions, reserved)
+            if profile.mode == "hold" and (len(actions) != 1 or actions[0].kind != "key"):
+                raise ValueError("按住映射只填写一个按键或组合键，如 v 或 ctrl+v。")
+            if profile.mode in ("repeat", "hold") and any(
+                bound.get(role, "").split("+")[-1] == "Pause"
+                for role in ("current", "profile:" + profile.name)
+            ):
+                raise ValueError("Pause 可能没有松开事件，请为按住模式更换热键。")
+            _check_actions(actions, reserved, profile.mode in ("repeat", "toggle"))
         except ValueError as exc:
             raise ValueError(f"配置“{profile.name}”：{exc}") from exc
         validated[profile.name] = (actions, profile.interval_ms)
@@ -159,7 +193,7 @@ def validate(settings: Settings) -> dict[str, tuple[list[Action], int]]:
 
 
 def load_config(path: Path | None = None) -> Settings:
-    """Read v1/v2/v3 without rewriting the original until an explicit save/start."""
+    """Migrate only in memory until an explicit save/start."""
     target = path or config_path()
     try:
         data = json.loads(target.read_text(encoding="utf-8-sig"))
@@ -170,7 +204,7 @@ def load_config(path: Path | None = None) -> Settings:
     if not isinstance(data, dict):
         raise ValueError("配置文件格式无效。")
     version = data.get("version", 2 if "profiles" in data else 1)
-    if type(version) is not int or version not in (1, 2, CONFIG_VERSION):
+    if type(version) is not int or version not in (1, 2, 3, CONFIG_VERSION):
         raise ValueError(f"不支持的配置文件版本：{version}。")
     rows = data.get("profiles")
     if version == 1 and "profiles" not in data and "sequence" in data:
@@ -200,12 +234,15 @@ def load_config(path: Path | None = None) -> Settings:
                 raise ValueError
         except ValueError as exc:
             raise ValueError(f"配置“{name}”的动作间隔无效。") from exc
-        profiles.append(Profile(name, row.get("hotkey", ""), interval, row["sequence"]))
+        mode = row.get("mode") if version >= 4 else "toggle"
+        if not isinstance(mode, str) or mode not in MODES:
+            raise ValueError(f"配置“{name}”的执行模式无效。")
+        profiles.append(Profile(name, row.get("hotkey", ""), interval, row["sequence"], mode))
 
     active = data.get("active_profile")
     if not isinstance(active, str) or active not in names:
         active = profiles[0].name
-    if version < CONFIG_VERSION:
+    if version < 3:
         # Keep both F12 and the former pass-through behavior for existing users.
         settings = Settings(profiles, active, panic_key="F12", float_key="", exclusive=False)
     else:
@@ -213,11 +250,16 @@ def load_config(path: Path | None = None) -> Settings:
         for attr in ("panic_key", "current_key", "float_key", "exclusive", "click_toggle", "theme"):
             if attr in data:
                 setattr(settings, attr, data[attr])
-        if settings.theme not in THEMES or not all(
-            isinstance(flag, bool) for flag in (settings.exclusive, settings.click_toggle)
-        ):
-            raise ValueError("配置文件中的界面主题或开关设置无效。")
+        if version >= 4:
+            for attr in ("ball_size", "ball_opacity", "ball_locked", "ball_passthrough",
+                         "ball_minimal", "sound"):
+                if attr in data:
+                    setattr(settings, attr, data[attr])
     _resolve_keys(settings, warnings)
+    if settings.ball_passthrough is True and not settings.float_key:
+        settings.ball_passthrough = False
+        warnings.append("未绑定展开主窗口的热键，已关闭鼠标穿透。")
+    _validate_preferences(settings)
     settings.load_warning = "\n".join(warnings)
     return settings
 

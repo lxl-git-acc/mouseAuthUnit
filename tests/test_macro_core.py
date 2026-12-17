@@ -1,6 +1,7 @@
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 from macro_core import Action, MacroEngine, SequenceError, find_reserved_keys, parse_sequence
 
@@ -49,6 +50,59 @@ class ParseSequenceTests(unittest.TestCase):
 
 
 class MacroEngineTests(unittest.TestCase):
+    def test_once_skips_only_the_last_implicit_delay(self):
+        seen = []
+        actions = [Action("key", "a"), Action("wait", 250), Action("key", "b")]
+        engine = MacroEngine(seen.append)
+        with patch.object(engine._stop_event, "wait", return_value=False) as wait:
+            self.assertTrue(engine.start(actions, 100, once=True))
+            engine.wait(1)
+            self.assertFalse(engine.running)
+            self.assertEqual(seen, [actions[0], actions[2]])
+            self.assertEqual([c.args[0] for c in wait.call_args_list], [0.1, 0.25])
+
+    def test_once_honors_explicit_final_wait(self):
+        engine = MacroEngine(lambda _: None)
+        with patch.object(engine._stop_event, "wait", return_value=False) as wait:
+            engine.start([Action("hold", "w"), Action("wait", 500)], 0, once=True)
+            engine.wait(1)
+            wait.assert_called_once_with(0.5)
+
+    def test_long_text_is_interruptible(self):
+        seen = []
+
+        def stop_after_chunk(action):
+            seen.append(action)
+            engine.stop()
+
+        value = "文字" * 500
+        engine = MacroEngine(stop_after_chunk)
+        engine.start([Action("text", value), Action("key", "a")], 0, once=True)
+        engine.wait(1)
+        self.assertEqual(len(seen), 1)
+        self.assertTrue(value.startswith(seen[0].value))
+        self.assertLess(len(seen[0].value), len(value))
+
+    def test_chunking_preserves_text_and_action_delay(self):
+        seen = []
+        value = "中文及空格 hello " * 5
+        engine = MacroEngine(seen.append)
+        with patch.object(engine._stop_event, "wait", return_value=False) as wait:
+            engine.start([Action("text", value), Action("key", "a")], 200, once=True)
+            engine.wait(1)
+            wait.assert_called_once_with(0.2)
+        self.assertEqual("".join(a.value for a in seen if a.kind == "text"), value)
+        self.assertEqual(seen[-1], Action("key", "a"))
+
+    def test_zero_delay_loop_yields_even_for_wait_only_sequence(self):
+        for action in (Action("wait", 0), Action("hold", "w")):
+            engine = MacroEngine(lambda _: None)
+            with patch.object(engine._stop_event, "wait", side_effect=lambda _: engine.stop()) as wait:
+                engine.start([action], 0)
+                engine.wait(1)
+                wait.assert_called_once()
+                self.assertGreater(wait.call_args.args[0], 0)
+
     def test_engine_is_restartable_from_finished_callback(self):
         callback_saw_stopped = threading.Event()
         engine = None

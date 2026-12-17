@@ -30,6 +30,12 @@ class SimulatedInput:
     def release_all(self):
         self.log.append(("release", None))
 
+    def press_mapping(self, owner, key):
+        self.log.append(("mapping", owner))
+
+    def release_mappings(self):
+        self.log.append(("clear mappings", None))
+
 
 class RuntimeTests(unittest.TestCase):
     @classmethod
@@ -172,6 +178,49 @@ class RuntimeTests(unittest.TestCase):
         self.assertFalse(rt.busy)
         self.assertFalse(rt.engine.running)
         self.assertEqual(self.controller.log, [("prepare", "invalid")])
+
+    def test_error_while_mapping_is_down_releases_it(self):
+        rt = self.runtime
+        rt.hold("voice", "Mouse5")
+        rt.toggle("invalid")
+        self.until(lambda: rt.state == "error")
+        self.assertFalse(rt.busy)
+        self.assertEqual(self.controller.log[-1], ("clear mappings", None))
+
+    def test_key_up_failure_blocks_switch_and_emergency_can_retry(self):
+        rt = self.runtime
+        rt.toggle("A")
+        self.expect_running("A")
+        with patch.object(self.controller, "release_all", side_effect=RuntimeError("松开失败")):
+            rt.toggle("B")
+            self.until(lambda: rt.state == "error")
+            self.assertIn("松开失败", rt.message)
+            rt.toggle("C")
+            self.assertFalse(rt.busy)
+            self.assertNotIn(("prepare", "B"), self.controller.log)
+            self.assertNotIn(("prepare", "C"), self.controller.log)
+        rt.stop()
+        self.assertEqual(self.controller.log[-1], ("release", None))
+        self.assertEqual(rt.state, "idle")
+
+    def test_released_repeat_cannot_restart_after_switch(self):
+        rt = self.runtime
+        rt.toggle("A")
+        self.expect_running("A")
+        rt.toggle("B", mode="repeat", trigger="Mouse4")
+        rt.release("Mouse4")
+        self.until(lambda: not rt.busy)
+        self.assertNotIn(("prepare", "B"), self.controller.log)
+
+    def test_release_event_starts_without_waiting_for_poll(self):
+        rt = self.runtime
+        self.released = False
+        rt.toggle("A")
+        self.app.processEvents()
+        rt._poll.stop()
+        self.released = True
+        rt.release("A")
+        self.expect_running("A")
 
 
 if __name__ == "__main__":

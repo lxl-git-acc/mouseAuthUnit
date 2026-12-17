@@ -24,6 +24,10 @@ class Runtime(QObject):
         self.prepare = prepare
         self.state, self.name, self.message = "idle", "", ""
         self.pending = ""
+        self.mode = "toggle"
+        self.trigger = ""
+        self.mappings: dict[str, str] = {}
+        self._mapped_since = 0.0
         self.started = 0.0
         self._deadline = 0.0
         self._not_before = 0.0
@@ -37,10 +41,21 @@ class Runtime(QObject):
 
     @property
     def busy(self) -> bool:
-        return self._worker_active or bool(self.pending)
+        return self._worker_active or bool(self.pending or self.mappings)
+
+    @property
+    def display_state(self) -> str:
+        return "running" if self.mappings and self.state == "idle" else self.state
+
+    @property
+    def active_mapping(self) -> str:
+        if self.mappings and not (self._worker_active or self.pending):
+            return next(reversed(self.mappings.values()))
+        return ""
 
     def elapsed(self) -> str:
-        total = int(time.monotonic() - self.started) if self.started else 0
+        started = self._mapped_since if self.active_mapping else self.started
+        total = int(time.monotonic() - started) if started else 0
         hours, rest = divmod(total, 3600)
         minutes, seconds = divmod(rest, 60)
         return (f"{hours:02d}:" if hours else "") + f"{minutes:02d}:{seconds:02d}"
@@ -49,12 +64,55 @@ class Runtime(QObject):
         self.state, self.message = state, message
         self.changed.emit()
 
-    def toggle(self, name: str, *, delay: float = 0.0) -> None:
+    def _can_start(self) -> bool:
+        if self._closing or self._failure:
+            return False
+        if self.state == "error":
+            # Retry residual keys before accepting new input after a driver failure.
+            self.stop()
+        return self.state != "error"
+
+    def hold(self, name: str, trigger: str) -> None:
+        """Direct mappings own their keys independently of the sequence worker."""
+        if not trigger or not self._can_start() or trigger in self.mappings:
+            return
+        try:
+            actions, _ = self.prepare(name)
+            if not self.mappings:
+                self._mapped_since = time.monotonic()
+            self.mappings[trigger] = name
+            self.controller.press_mapping(trigger, str(actions[0].value))
+        except Exception as exc:
+            self.stop(f"按住映射失败：{exc}")
+            return
+        self.changed.emit()
+
+    def release(self, trigger: str) -> None:
         if self._closing:
             return
-        if self.busy and name in (self.pending, self.name):
-            self.stop()
+        if trigger in self.mappings:
+            try:
+                self.controller.release_mapping(trigger)
+            except RuntimeError as exc:
+                self.stop(str(exc))
+                return
+            del self.mappings[trigger]
+            self.changed.emit()
+        if trigger and self.mode == "repeat" and trigger == self.trigger:
+            self._stop_sequence()
+        elif self.pending and not self._worker_active:
+            QTimer.singleShot(0, self, self._try_start)
+
+    def toggle(self, name: str, *, delay: float = 0.0, mode: str = "toggle",
+               trigger: str = "") -> None:
+        if not self._can_start():
             return
+        if mode == "toggle" and (self._worker_active or self.pending) and name in (self.pending, self.name):
+            self._stop_sequence()
+            return
+        if mode == "once" and (self.pending or self._worker_active) and name == (self.pending or self.name):
+            return
+        self.mode, self.trigger = mode, trigger
         self.pending = name
         now = time.monotonic()
         self._deadline = now + 5
@@ -73,9 +131,13 @@ class Runtime(QObject):
             self._set("waiting", "松开热键后启动")
         # Defer even for a mouse click so a queued emergency stop takes priority.
         self._poll.start()
+        if time.monotonic() >= self._not_before:
+            QTimer.singleShot(0, self, self._try_start)
 
     @Slot()
     def _try_start(self) -> None:
+        if self._worker_active:
+            return
         if not self.pending or self._closing:
             self._poll.stop()
             return
@@ -84,7 +146,7 @@ class Runtime(QObject):
             return
         if time.monotonic() < self._not_before:
             return
-        if not self.released():
+        if self.mode != "repeat" and not self.released():
             if self.state == "starting":
                 self._set("waiting", "松开热键后启动")
             return
@@ -92,16 +154,31 @@ class Runtime(QObject):
         self.pending = ""
         try:
             actions, interval = self.prepare(self.name)
-            if not self.engine.start(actions, interval):
+            if not self.engine.start(actions, interval, once=self.mode == "once"):
                 raise RuntimeError("上一个宏尚未停止。")
         except (ValueError, OSError, RuntimeError) as exc:
-            self._set("error", str(exc))
+            self.stop(str(exc))
             return
         self._worker_active = True
         self.started = time.monotonic()
         self._set("running")
 
     def stop(self, failure: str = "") -> None:
+        if self.state == "error" and not self._worker_active:
+            try:
+                self.controller.release_all()
+            except RuntimeError as exc:
+                failure = str(exc)
+        if self.mappings:
+            try:
+                self.controller.release_mappings()
+                self.mappings.clear()
+            except RuntimeError as exc:
+                failure = str(exc)
+        self._stop_sequence(failure)
+
+    def _stop_sequence(self, failure: str = "") -> None:
+        self.trigger = ""
         self.pending = ""
         self._poll.stop()
         self._failure = failure if self._worker_active else ""
@@ -114,7 +191,10 @@ class Runtime(QObject):
 
     def _worker_finished(self, error: str | None) -> None:
         # Release before notifying Qt. Never start the next worker from a hook.
-        self.controller.release_all()
+        try:
+            self.controller.release_all()
+        except RuntimeError as exc:
+            error = str(exc)
         if not self._closing:
             self._finished.emit(error)
 
@@ -129,6 +209,7 @@ class Runtime(QObject):
         elif self.pending:
             self._wait_for_release()
         else:
+            self.trigger = ""
             self._set("idle")
 
     def close(self) -> None:
@@ -137,4 +218,9 @@ class Runtime(QObject):
         self.pending = ""
         self.engine.stop()
         self.engine.wait(1.5)
-        self.controller.release_all()
+        try:
+            self.controller.release_all()
+        finally:
+            if self.mappings:
+                self.controller.release_mappings()
+                self.mappings.clear()

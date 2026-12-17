@@ -224,6 +224,34 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual(self.hk._keyboard.suppress_event.call_count, 3)
         self.hk._mouse.suppress_event.assert_not_called()
 
+    def test_release_uses_original_command_even_after_rebinding(self):
+        ups = []
+        self.hk.on_release = ups.append
+        self.mouse(4)
+        self.mouse(4)
+        self.key(0x77)
+        self.key(0x77, False)
+        self.assertTrue(self.hk.released("B"))
+        self.assertFalse(self.hk.released("toggle"))
+        self.hk.update({"new": "Mouse4"}, False)
+        self.mouse(4, False, flags=1)
+        self.mouse(4, False)
+        self.mouse(4, False)
+        self.assertEqual(self.commands, ["toggle", "B"])
+        self.assertEqual(ups, ["B", "toggle"])
+        self.assertTrue(self.hk.released())
+
+    def test_modifier_release_notifies_even_after_primary_was_released(self):
+        ups = []
+        self.hk.on_release = ups.append
+        self.key(0xA0)
+        self.mouse(5)
+        self.mouse(5, False)
+        self.assertFalse(self.hk.released("float"))
+        self.key(0xA0, False)
+        self.assertTrue(self.hk.released("float"))
+        self.assertEqual(ups, ["float", ""])
+
     @patch("hotkeys.time.monotonic")
     def test_pause_without_release_recovers(self, monotonic):
         monotonic.return_value = 1.0

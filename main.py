@@ -4,26 +4,29 @@ from __future__ import annotations
 
 import shutil
 import sys
+from dataclasses import replace
 from datetime import datetime
 
 from PySide6.QtCore import QEvent, QLockFile, QSignalBlocker, Qt, QTimer, Signal, Slot
-from PySide6.QtGui import QFont
+from PySide6.QtGui import QFont, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
-    QApplication, QDialog, QFrame, QInputDialog, QMessageBox, QScrollArea, QSizeGrip,
+    QApplication, QDialog, QFrame, QMessageBox, QScrollArea, QSizeGrip,
     QSizePolicy, QSpinBox, QWidget,
 )
 
-from dialogs import CaptureDialog, Preferences, assign_key
+from dialogs import CaptureDialog, Preferences, ProfileNameDialog, assign_key
 from floating import FloatingBall
 from hotkeys import HotkeyManager, probe_hotkey
 from input_controller import InputController
+from macro_core import parse_sequence
 from profiles import (
-    Profile, bindings, config_path, default_settings, load_config, load_position,
+    MODES, Profile, bindings, config_path, default_settings, load_config, load_position,
     next_hotkey, save_config, save_position,
 )
 from runtime import Runtime
+from reference import ActionReference
 from widgets import (
-    ActionEditor, ProfileButton, TitleBar, button, column, icon, label, palette,
+    ActionEditor, ChoiceBox, IntervalBox, ProfileButton, StatusText, TitleBar, button, column, icon, label, palette,
     refresh_icons, row, styles,
 )
 
@@ -41,6 +44,7 @@ STATES = {
 
 class MacroApp(QWidget):
     triggered = Signal(str)
+    released = Signal(str)
     captured = Signal(object)
 
     def __init__(self, *, manager_factory=HotkeyManager, controller=None, settings=None):
@@ -48,19 +52,26 @@ class MacroApp(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setWindowTitle(APP_TITLE)
         self.setWindowIcon(icon("logo", "#ffffff", 64))
-        self.resize(914, 596)
         self.setMinimumSize(798, 535)
+        screen = self.screen().availableGeometry()
+        self.resize(min(980, screen.width() - 24), min(644, screen.height() - 24))
         self.settings = settings if settings is not None else load_config()
         self._closing = False
         self._dirty = False
+        self._plans = {}
+        self._saved_active = ""
+        self._was_running = False
         self._loading = True
         self._listener_failed = False
         self._last_notice = ""
+        self._notice_error = False
         self._position = load_position()
         self.triggered.connect(self._on_trigger, Qt.ConnectionType.QueuedConnection)
         self.captured.connect(self._on_capture, Qt.ConnectionType.QueuedConnection)
         self.hotkeys = manager_factory(self.triggered.emit, self.captured.emit)
-        self.runtime = Runtime(controller or InputController(), self.hotkeys.released, self._prepare)
+        self.hotkeys.on_release = self.released.emit
+        self.runtime = Runtime(controller or InputController(), self._ready, self._prepare)
+        self.released.connect(self.runtime.release, Qt.ConnectionType.QueuedConnection)
         self.runtime.changed.connect(self._refresh_state)
         self.ball = FloatingBall()
         self.ball.restore_requested.connect(self.restore)
@@ -70,9 +81,16 @@ class MacroApp(QWidget):
         self.ball.quit_requested.connect(self.close)
         self.ball.position_changed.connect(self._save_position)
         self._build()
+        self._lint_timer = QTimer(self, interval=220, singleShot=True)
+        self._lint_timer.timeout.connect(self._check_sequence)
+        self.save_shortcut = QShortcut(QKeySequence("Ctrl+S"), self)
+        self.save_shortcut.setAutoRepeat(False)
+        self.save_shortcut.activated.connect(self.save_btn.click)
+        self.dismiss_help = QShortcut(QKeySequence("Esc"), self)
+        self.dismiss_help.setEnabled(False)
+        self.dismiss_help.activated.connect(self._help)
         self._apply_theme()
-        self._sync_bindings()
-        self._select(self.settings.active_profile)
+        self._select(self.settings.active_profile, sync_bindings=True)
         self.hotkeys.start()
         self.clock = QTimer(self, interval=500)
         self.clock.timeout.connect(self._tick)
@@ -94,15 +112,21 @@ class MacroApp(QWidget):
         body = column(shell, (1, 1, 1, 1), 0)
         bar = TitleBar()
         bar.setObjectName("header")
-        head = row(bar, (21, 12, 12, 12), 9)
+        head = row(bar, (20, 11, 12, 11), 8)
         logo = label()
         logo.setPixmap(self.windowIcon().pixmap(32, 32))
         head.addWidget(logo)
         head.addWidget(label(APP_TITLE, "brand"))
         head.addStretch()
-        self.preferences = button("", self._preferences, "flat", "settings", "设置 · 全局热键、悬浮球与主题")
+        self.preferences = button(" 设置", self._preferences, "tool", "settings", "设置 · 全局热键、悬浮球与主题")
         head.addWidget(self.preferences)
-        head.addWidget(button(" 收为悬浮球", self.collapse, "float", "orb"))
+        self.collapse_btn = button(" 收为悬浮球", self.collapse, "float", "orb")
+        head.addWidget(self.collapse_btn)
+        divider = QFrame()
+        divider.setObjectName("divider")
+        divider.setFixedSize(1, 20)
+        head.addSpacing(4)
+        head.addWidget(divider)
         head.addWidget(button("", self.collapse, "flat", "minus", "最小化为悬浮球"))
         head.addWidget(button("", self.close, "exit", "close", "退出并停止宏"))
         body.addWidget(bar)
@@ -111,14 +135,16 @@ class MacroApp(QWidget):
         body.addLayout(content, 1)
         side = QFrame()
         side.setObjectName("sidebar")
-        side.setFixedWidth(243)
+        side.setFixedWidth(240)
         content.addWidget(side)
-        sidebar = column(side, (13, 21, 13, 18), 13)
-        top = row(margins=(8, 0, 9, 0))
-        top.addWidget(label("本地配置", "label"))
-        top.addStretch()
-        self.total = label("", "muted")
+        sidebar = column(side, (12, 20, 12, 20), 12)
+        top = row(margins=(8, 0, 4, 0), gap=3)
+        top.addWidget(label("本地配置", "sectionTitle"))
+        self.total = label("", "itemCount")
         top.addWidget(self.total)
+        top.addStretch()
+        self.mode = button("", self._preferences, "hint", "", "设置热键响应方式")
+        top.addWidget(self.mode)
         sidebar.addLayout(top)
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
@@ -127,18 +153,23 @@ class MacroApp(QWidget):
         self.items = column(items, gap=5)
         self.items.setAlignment(Qt.AlignmentFlag.AlignTop)
         self.scroll.setWidget(items)
+        self.scroll.verticalScrollBar().rangeChanged.connect(self._reveal)
         sidebar.addWidget(self.scroll, 1)
+        actions = row(gap=8)
         self.new_btn = button(" 新建配置", self._new, "", "plus")
-        sidebar.addWidget(self.new_btn)
+        self.copy_btn = button(" 复制", self._copy, "", "copy", "复制当前配置，保留动作和模式，热键留空")
+        actions.addWidget(self.new_btn, 1)
+        actions.addWidget(self.copy_btn)
+        sidebar.addLayout(actions)
 
-        form = column(margins=(28, 21, 28, 19), gap=16)
+        form = column(margins=(24, 18, 24, 20), gap=16)
         content.addLayout(form, 1)
         heading = row(gap=5)
         self.title = label("", "title")
         self.title.setMinimumWidth(30)
         self.title.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
         self.rename_btn = button("", self._rename, "flat", "edit", "重命名")
-        self.delete_btn = button("", self._delete, "flat", "trash", "删除配置")
+        self.delete_btn = button("", self._delete, "exit", "trash", "删除配置")
         heading.addWidget(self.title)
         heading.addWidget(self.rename_btn)
         heading.addWidget(self.delete_btn)
@@ -147,27 +178,41 @@ class MacroApp(QWidget):
         heading.addWidget(self.status)
         form.addLayout(heading)
 
-        fields = row(gap=18)
+        fields = row(gap=12)
         self.binding = button("未绑定", self._bind, "binding", "key", "点击重新录入或解除绑定")
-        self.delay = QSpinBox()
+        self.binding.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.execution_mode = ChoiceBox()
+        self.execution_mode.setAccessibleName("执行模式")
+        self.execution_mode.addItems(list(MODES.values()))
+        self.execution_mode.currentIndexChanged.connect(self._edited)
+        self.delay = IntervalBox()
         self.delay.setRange(0, 3_600_000)
         self.delay.setSingleStep(10)
         self.delay.setSuffix("  ms")
         self.delay.setButtonSymbols(QSpinBox.ButtonSymbols.NoButtons)
         self.delay.setAccessibleName("动作间隔（毫秒）")
         self.delay.valueChanged.connect(self._edited)
-        for title, field in (("启停热键", self.binding), ("动作间隔", self.delay)):
-            group = column(gap=7)
+        for title, field in (("触发热键", self.binding), ("执行模式", self.execution_mode),
+                             ("动作间隔", self.delay)):
+            group = column(gap=6)
+            field.setFixedHeight(40)
             group.addWidget(label(title, "label"))
             group.addWidget(field)
             fields.addLayout(group, 1)
         form.addLayout(fields)
 
-        area = column(gap=7)
-        line = row()
-        line.addWidget(label("动作序列", "label"))
+        area = column(gap=6)
+        line = row(gap=6)
+        line.addWidget(label("动作序列", "sectionTitle"))
+        self.count = label("", "itemCount")
+        line.addWidget(self.count)
         line.addStretch()
-        self.help = button(" 语法参考", self._help, "hint", "help")
+        self.undo_btn = button("", self._undo, "flat", "undo", "撤销编辑  Ctrl+Z")
+        self.redo_btn = button("", self._redo, "flat", "redo", "重做编辑  Ctrl+Y")
+        line.addWidget(self.undo_btn)
+        line.addWidget(self.redo_btn)
+        self.help = button(" 语法参考", self._help, "referenceToggle", "book", "展开动作参考并插入示例")
+        self.help.setCheckable(True)
         line.addWidget(self.help)
         area.addLayout(line)
         box = QFrame()
@@ -175,40 +220,49 @@ class MacroApp(QWidget):
         inside = column(box, (1, 6, 1, 2), 3)
         self.editor = ActionEditor()
         self.editor.textChanged.connect(self._edited)
+        self.editor.undoAvailable.connect(self._update_history)
+        self.editor.redoAvailable.connect(self._update_history)
         inside.addWidget(self.editor, 1)
         codefoot = QFrame()
         codefoot.setObjectName("codefoot")
-        notes = row(codefoot, (13, 9, 14, 8))
+        notes = row(codefoot, (12, 9, 12, 9))
         self.repeat_icon = label()
         notes.addWidget(self.repeat_icon)
-        notes.addWidget(label("顺序循环", "muted"))
-        notes.addStretch()
-        self.count = label("", "muted")
-        notes.addWidget(self.count)
+        self.mode_hint = StatusText()
+        self.mode_hint.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        notes.addWidget(self.mode_hint, 1)
+        self.line_info = label("", "muted")
+        self.editor.cursorPositionChanged.connect(self._cursor_moved)
+        notes.addWidget(self.line_info)
         inside.addWidget(codefoot)
-        area.addWidget(box, 1)
+        editing = row(gap=10)
+        editing.addWidget(box, 1)
+        self.reference = ActionReference()
+        self.reference.insert_requested.connect(self._insert_example)
+        self.reference.hide()
+        editing.addWidget(self.reference)
+        area.addLayout(editing, 1)
         form.addLayout(area, 1)
-        self.notice = label("", "note")
-        self.notice.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        self.notice.setHidden(True)
-        form.addWidget(self.notice)
 
         bottom = QFrame()
         bottom.setObjectName("footer")
-        foot = row(bottom, (20, 15, 7, 15), 11)
-        self.save_btn = button(" 保存全部", self._save, "", "save")
+        foot = row(bottom, (20, 14, 6, 14), 12)
+        self.save_btn = button(" 保存全部", self._save, "", "save", "保存全部配置  Ctrl+S")
         foot.addWidget(self.save_btn)
-        self.mode = button("", self._preferences, "hint", "settings", "调整热键响应和主题")
-        foot.addWidget(self.mode)
-        foot.addStretch()
-        self.panic_btn = button("紧急停止", self.emergency_stop, "panic")
+        self.notice = StatusText()
+        self.notice.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        foot.addWidget(self.notice, 1)
+        self.panic_btn = button("紧急停止", self.emergency_stop, "panic", "pause")
         self.toggle_btn = button("启动", self._button_toggle, "primary", "play")
+        for btn in (self.save_btn, self.panic_btn, self.toggle_btn):
+            btn.setFixedHeight(40)
         foot.addWidget(self.panic_btn)
         foot.addWidget(self.toggle_btn)
         foot.addWidget(QSizeGrip(self), 0, Qt.AlignmentFlag.AlignBottom)
         body.addWidget(bottom)
-        self._controls = [self.new_btn, self.rename_btn, self.delete_btn, self.binding,
-                          self.preferences, self.mode, self.save_btn, self.help, self.scroll]
+        self._controls = [self.new_btn, self.copy_btn, self.rename_btn, self.delete_btn,
+                          self.binding, self.execution_mode,
+                          self.preferences, self.mode, self.save_btn, self.scroll]
 
     def _system_theme(self, *_):
         if self.settings.theme == "system":
@@ -225,23 +279,29 @@ class MacroApp(QWidget):
             self.setStyleSheet(styles(self.colors))
             self.editor.set_colors(self.colors)
         refresh_icons(self, self.colors)
-        self.repeat_icon.setPixmap(icon("loop", self.colors["muted"]).pixmap(15, 15))
+        self._style_status()
+        self._notice(self._last_notice, self._notice_error)
+        self._check_sequence()
 
     def _notice(self, text="", error=False):
         self._last_notice = text
-        self.notice.setToolTip(text)
-        color = self.colors["red" if error else "muted"]
+        self._notice_error = error
+        color = self.colors["red" if error else "amber" if self._dirty else "muted"]
         self.notice.setStyleSheet(f"color:{color}")
-        self.notice.setVisible(bool(text))
-        self._elide()
+        self.notice.show_message(text or ("有未保存的修改" if self._dirty else ""))
 
     def _elide(self):
         width = max(self.width()-565, 150)
         name = self.settings.active_profile
         self.title.setText(self.title.fontMetrics().elidedText(name, Qt.ElideRight, width))
         self.title.setToolTip(name)
-        self.notice.setText(self.notice.fontMetrics().elidedText(
-            self._last_notice.replace("\n", "  "), Qt.ElideRight, self.width()-312))
+        key = self.current.hotkey
+        display = self.binding.fontMetrics().elidedText(
+            self._compact(key) or "点击录入", Qt.ElideMiddle, max(60, self.binding.width()-61))
+        self.binding.setText("  " + display)
+        tip = f"{key} · 点击更换或解除绑定" if key else "点击录入热键"
+        self.binding.setToolTip(tip)
+        self.binding.setAccessibleName(tip)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -250,19 +310,27 @@ class MacroApp(QWidget):
 
     def _sync_bindings(self):
         s = self.settings
-        self.hotkeys.update(bindings(s), s.exclusive)
+        commands = bindings(s)
+        self.hotkeys.update(commands, s.exclusive)
+        local_save = "Ctrl+S" not in commands.values()
+        self.save_shortcut.setEnabled(local_save)
+        self.save_btn.setToolTip("保存全部配置" + ("  Ctrl+S" if local_save else ""))
+        self.save_btn.setAccessibleName(self.save_btn.toolTip())
         self.ball.configure([(p.name, p.hotkey) for p in s.profiles],
                             s.panic_key, s.click_toggle, self.dark)
-        self.panic_btn.setText("紧急停止   " + self._compact(s.panic_key))
+        self.ball.apply_settings(s)
+        self.panic_btn.setText(" 急停    " + self._compact(s.panic_key))
         self.panic_btn.setToolTip("紧急停止  " + s.panic_key)
-        self.mode.setText("  独占模式" if s.exclusive else "  共享模式")
+        self.mode.setText("独占模式" if s.exclusive else "共享模式")
+        self.collapse_btn.setToolTip("收起或展开主窗口" + (f"  {s.float_key}" if s.float_key else ""))
         self._rebuild_sidebar()
 
     @staticmethod
     def _compact(key):
         if len(key) <= 16:
             return key
-        return key.replace("Ctrl+", "C+").replace("Alt+", "A+").replace("Shift+", "S+")
+        return (key.replace("Ctrl+", "C+").replace("Alt+", "A+").replace("Shift+", "S+")
+                .replace("PrintScreen", "PrtSc").replace("ScrollLock", "ScrLk"))
 
     def _rebuild_sidebar(self):
         while self.items.count():
@@ -270,29 +338,48 @@ class MacroApp(QWidget):
             old.hide()
             old.deleteLater()
         self.total.setText(f"{len(self.settings.profiles)} 组")
+        self._profile_items = {}
         for profile in self.settings.profiles:
             active = profile.name == self.settings.active_profile
             item = ProfileButton(profile, active, self.colors)
-            item.clicked.connect(lambda _=False, name=profile.name: self._select(name))
+            self._profile_items[profile.name] = item
+            item.clicked.connect(lambda _=False, name=profile.name: self._choose_profile(name))
             self.items.addWidget(item)
             if active:
                 self._selected = item
         QTimer.singleShot(0, self, self._reveal)
 
     def _reveal(self):
-        if self.isVisible():
+        if self.isVisible() and self._selected.isVisible():
             self.scroll.ensureWidgetVisible(self._selected, 0, 6)
 
-    def _select(self, name):
+    def _choose_profile(self, name):
+        if name == self.settings.active_profile:
+            self.editor.setFocus()
+        else:
+            self._select(name)
+
+    def _select(self, name, *, sync_bindings=False):
         self.settings.active_profile = name
         p = self.current
         self._loading = True
-        self.binding.setText("  " + (p.hotkey or "未绑定 · 点击录入"))
+        self.execution_mode.setCurrentIndex(tuple(MODES).index(p.mode))
         self.delay.setValue(p.interval_ms)
         self.editor.setPlainText(p.sequence)
         self._loading = False
         self._update_count()
-        self._rebuild_sidebar()
+        self._cursor_moved()
+        self._lint_timer.stop()
+        self._check_sequence()
+        if sync_bindings:
+            self._sync_bindings()
+        else:
+            self._selected.selected = False
+            self._selected.update()
+            self._selected = self._profile_items[name]
+            self._selected.selected = True
+            self._selected.update()
+            self._reveal()
         self._elide()
         self._refresh_state()
 
@@ -300,63 +387,126 @@ class MacroApp(QWidget):
         count = sum(1 for s in self.current.sequence.splitlines() if s.strip() and not s.lstrip().startswith("#"))
         self.count.setText(f"{count} 个动作")
 
+    def _cursor_moved(self):
+        self.line_info.setText(f"第 {self.editor.textCursor().blockNumber() + 1} 行")
+
+    def _update_history(self):
+        doc = self.editor.document()
+        self.undo_btn.setEnabled(not self.runtime.busy and doc.isUndoAvailable())
+        self.redo_btn.setEnabled(not self.runtime.busy and doc.isRedoAvailable())
+
+    def _undo(self):
+        self.editor.undo()
+        self.editor.setFocus()
+
+    def _redo(self):
+        self.editor.redo()
+        self.editor.setFocus()
+
+    def _check_sequence(self):
+        mode = self.current.mode
+        glyph, note = {
+            "once": ("play", "执行一轮后自动停止"),
+            "repeat": ("repeat", "按住热键循环，松开即停"),
+            "hold": ("hold", "按下时映射，松开时释放"),
+            "toggle": ("loop", "松开热键后循环，再按一次停止"),
+        }[mode]
+        tone = "muted"
+        try:
+            actions = parse_sequence(self.current.sequence)
+            if mode == "hold" and (len(actions) != 1 or actions[0].kind != "key"):
+                raise ValueError("按住映射只需一个按键或组合键，如 v 或 ctrl+v")
+        except ValueError as exc:
+            glyph, note, tone = "alert", str(exc), "red"
+        self.mode_hint.setStyleSheet(f"color:{self.colors[tone]};font-size:12px;")
+        self.mode_hint.show_message(note)
+        self.repeat_icon.setPixmap(icon(glyph, self.colors[tone]).pixmap(16, 16))
+
     def _edited(self):
         if self._loading or self.runtime.busy:
             return
-        if (self.current.interval_ms, self.current.sequence) == (self.delay.value(), self.editor.toPlainText()):
+        mode = tuple(MODES)[self.execution_mode.currentIndex()]
+        p = self.current
+        if (p.interval_ms, p.sequence, p.mode) == (self.delay.value(), self.editor.toPlainText(), mode):
             return
-        self.current.interval_ms = self.delay.value()
-        self.current.sequence = self.editor.toPlainText()
+        changed_mode = p.mode != mode
+        p.interval_ms, p.sequence, p.mode = self.delay.value(), self.editor.toPlainText(), mode
         self._update_count()
         self._changed()
+        self._lint_timer.start()
+        if changed_mode:
+            self._selected.update()
+            self._check_sequence()
+            self._refresh_state()
 
     def _changed(self):
         self._dirty = True
+        self._plans.clear()
         if self.runtime.state == "error":
             self.runtime.stop()
         self._notice("有未保存的修改")
 
     def _prompt(self, title, initial=""):
-        name, accepted = QInputDialog.getText(self, title, "配置名称", text=initial)
-        name = name.strip()
-        if not accepted or (name == initial and initial):
-            return None
-        if not name or any(p.name == name for p in self.settings.profiles):
-            self._notice("配置名称不能为空或重复。", True)
-            return None
-        return name
+        dialog = ProfileNameDialog(self, title, initial)
+        accepted = dialog.exec() == QDialog.DialogCode.Accepted
+        name = dialog.field.text().strip()
+        dialog.deleteLater()
+        return name if accepted else None
 
     def _new(self):
         name = self._prompt("新建配置")
         if name:
-            self.settings.profiles.append(Profile(name, next_hotkey(self.settings)))
+            self.settings.profiles.append(Profile(name, next_hotkey(self.settings), mode="once"))
             self._changed()
-            self._select(name)
-            self._sync_bindings()
+            self._select(name, sync_bindings=True)
             self._check_conflicts()
+
+    def _copy(self):
+        source = self.current
+        names = {p.name for p in self.settings.profiles}
+        base = name = source.name + " 副本"
+        number = 2
+        while name in names:
+            name = f"{base} {number}"
+            number += 1
+        self.settings.profiles.append(replace(source, name=name, hotkey=""))
+        self._changed()
+        self._select(name, sync_bindings=True)
 
     def _rename(self):
         name = self._prompt("重命名配置", self.current.name)
         if name:
             self.current.name = name
-            self._select(name)
+            self.settings.active_profile = name
+            self._elide()
             self._sync_bindings()
             self._changed()
 
     def _delete(self):
         if len(self.settings.profiles) <= 1:
             return
-        if QMessageBox.question(self, "删除配置", f"确定删除“{self.current.name}”吗？",
-                                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes:
+        confirm = QMessageBox(self)
+        confirm.setWindowTitle("删除配置")
+        confirm.setTextFormat(Qt.PlainText)
+        confirm.setText(f"确定删除“{self.current.name}”吗？")
+        confirm.setInformativeText("保存全部后，删除将生效。")
+        cancel = confirm.addButton("取消", QMessageBox.RejectRole)
+        remove = confirm.addButton("删除", QMessageBox.DestructiveRole)
+        remove.setObjectName("panic")
+        confirm.setDefaultButton(cancel)
+        confirm.exec()
+        confirm.deleteLater()
+        if confirm.clickedButton() == remove:
+            index = self.settings.profiles.index(self.current)
             self.settings.profiles.remove(self.current)
-            self._select(self.settings.profiles[0].name)
-            self._sync_bindings()
+            sibling = self.settings.profiles[min(index, len(self.settings.profiles)-1)]
+            self._select(sibling.name, sync_bindings=True)
             self._changed()
 
     def _bind(self):
-        if assign_key(self, self.hotkeys, self.settings, self.current, "hotkey", "配置启停热键"):
+        if assign_key(self, self.hotkeys, self.settings, self.current, "hotkey", "配置触发热键"):
             self._sync_bindings()
-            self.binding.setText("  " + (self.current.hotkey or "未绑定 · 点击录入"))
+            self._elide()
             self._changed()
             self._refresh_state()
 
@@ -366,12 +516,10 @@ class MacroApp(QWidget):
         dlg.deleteLater()
         if accepted:
             try:
-                save_config(dlg.settings)
+                self._persist(dlg.settings)
             except (ValueError, OSError) as exc:
                 QMessageBox.warning(self, "无法保存设置", str(exc))
                 return
-            self.settings = dlg.settings
-            self._dirty = False
             self._apply_theme()
             self._sync_bindings()
             self._refresh_state()
@@ -385,25 +533,32 @@ class MacroApp(QWidget):
             self._notice("\n".join(warnings), True)
 
     def _help(self):
-        QMessageBox.information(self, "动作语法", (
-            "每行一个动作，按顺序循环。以 # 开头的行会被忽略。\n\n"
-            "a、回车、ctrl+c　　 单键或组合键\n"
-            "hold:w、持续:w　　 按住直到停止或切换\n"
-            "mouse:left　　　 　 单击左键，支持 right / middle\n"
-            "text:你好　　　　 　 输入文本\n"
-            "wait:500　　　　 　 单独等待 500 毫秒\n\n"
-            "除等待外，每个动作后均会加上动作间隔。"
-        ))
+        opened = self.reference.isHidden()
+        self.reference.setVisible(opened)
+        self.dismiss_help.setEnabled(opened)
+        self.help.setChecked(opened)
+        self.help.setText(" 收起参考" if opened else " 语法参考")
+        self.help.setToolTip("收起参考  Esc" if opened else "展开动作参考并插入示例")
+        self.help.setAccessibleName(self.help.toolTip())
+        self.editor.setFocus()
+
+    def _insert_example(self, code):
+        if not self.runtime.busy:
+            self.editor.insert_example(code, mapping=self.current.mode == "hold")
+
+    def _persist(self, settings):
+        self._plans = save_config(settings)
+        self._saved_active = settings.active_profile
+        self.settings = settings
+        self._dirty = False
 
     def _save(self):
         try:
-            save_config(self.settings)
+            self._persist(self.settings)
         except (ValueError, OSError) as exc:
             self._notice(str(exc), True)
             return False
-        self._dirty = False
         self._notice("全部配置已保存")
-        self._rebuild_sidebar()
         self._check_conflicts()
         return True
 
@@ -425,13 +580,26 @@ class MacroApp(QWidget):
         if command == "float":
             self.restore() if self.ball.isVisible() else self.collapse()
         elif command == "current":
-            self.toggle_current()
+            self._activate(self.settings.active_profile, trigger=command)
         elif command.startswith("profile:"):
-            self._activate(command[8:])
+            self._activate(command[8:], trigger=command)
 
-    def _activate(self, name):
-        if not self._closing and any(p.name == name for p in self.settings.profiles):
-            self.runtime.toggle(name)
+    def _ready(self):
+        # A single shot waits for modifiers only. Legacy toggles still wait
+        # for their own trigger, even when another side button is held.
+        command = self.runtime.trigger if self.runtime.mode == "toggle" else ""
+        return self.hotkeys.released(command)
+
+    def _activate(self, name, *, trigger="", delay=0.0):
+        profile = next((p for p in self.settings.profiles if p.name == name), None)
+        if self._closing or profile is None:
+            return
+        if trigger and profile.mode == "hold":
+            self.runtime.hold(name, trigger)
+            return
+        # Buttons and menus have no matching global key-up. Never latch a hold.
+        mode = profile.mode if trigger or profile.mode == "toggle" else "once"
+        self.runtime.toggle(name, delay=delay, mode=mode, trigger=trigger)
 
     def toggle_current(self):
         if self.runtime.busy:
@@ -444,25 +612,24 @@ class MacroApp(QWidget):
             self.runtime.stop()
         else:
             # Give users time to move the pointer off the start button.
-            self.runtime.toggle(self.settings.active_profile, delay=2)
+            self._activate(self.settings.active_profile, delay=2)
 
     def emergency_stop(self):
         self.ball.cancel_pending_click()
         self.runtime.stop()
-        self._notice("已请求紧急停止" if self.runtime.busy else "已紧急停止")
+        if self.runtime.state != "error":
+            self._notice("已请求紧急停止" if self.runtime.busy else "已紧急停止")
 
     def _prepare(self, name):
         if not self.hotkeys.is_alive():
             raise RuntimeError("热键监听不可用，已阻止启动。请重启工具。")
-        if self.settings.active_profile != name:
-            self._select(name)
-        actions = save_config(self.settings)[name]
-        self._dirty = False
+        if not self._plans or self._saved_active != self.settings.active_profile:
+            self._persist(self.settings)
         self._notice()
         # Never send the first simulated key to our own focused editor.
         if self.isActiveWindow() and self.isVisible():
             self.collapse()
-        return actions
+        return self._plans[name]
 
     def _refresh_state(self):
         runtime = self.runtime
@@ -475,33 +642,61 @@ class MacroApp(QWidget):
         self.delete_btn.setEnabled(not locked and len(self.settings.profiles) > 1)
         self.editor.setReadOnly(locked)
         self.delay.setReadOnly(locked)
+        mode = self.current.mode
+        self.delay.setEnabled(mode != "hold")
+        self._update_history()
+        self.reference.set_mode(mode)
+        self.reference.examples.setEnabled(not locked)
         key = self.current.hotkey or self.settings.current_key
-        self.toggle_btn.setText((" 停止" if locked else " 启动") + ("   " + self._compact(key) if key else ""))
-        hint = "立即停止" if locked else "点击后预留 2 秒切换到目标窗口"
+        start = " 启动" if mode == "toggle" else " 执行一次"
+        self.toggle_btn.setText((" 停止" if locked else start) + ("   " + self._compact(key) if key else ""))
+        hint = "立即停止全部操作" if locked else "点击后预留 2 秒切换到目标窗口"
         self.toggle_btn.setToolTip(hint + (" · " + key if key else ""))
         self.toggle_btn.setIcon(icon("stop" if locked else "play", "#ffffff"))
-        _, foreground, bg = STATES[runtime.state]
-        self.status.setStyleSheet(
-            f"color:{self.colors[foreground]};background:{self.colors[bg]};"
-            "font-weight:600;font-size:13px;padding:6px 13px;border-radius:12px;")
+        self._style_status()
         if runtime.message:
             self._notice(runtime.message, runtime.state == "error")
         elif runtime.state == "idle" and not self._dirty:
             self._notice()
+        running = runtime.display_state == "running"
+        if self._was_running != running:
+            self._was_running = running
+            if self.settings.sound:
+                self._play_sound(running)
         self._paint_status()
+
+    def _style_status(self):
+        _, foreground, bg = STATES[self.runtime.display_state]
+        self.status.setStyleSheet(
+            f"color:{self.colors[foreground]};background:{self.colors[bg]};"
+            "font-weight:600;font-size:13px;padding:6px 13px;border-radius:12px;")
+
+    @staticmethod
+    def _play_sound(running):
+        try:
+            import winsound
+            winsound.PlaySound("SystemAsterisk" if running else "SystemExclamation",
+                               winsound.SND_ALIAS | winsound.SND_ASYNC)
+        except (ImportError, RuntimeError):
+            pass  # The system sound scheme can be disabled.
 
     def _paint_status(self):
         r, p = self.runtime, self.current
+        if r.active_mapping:
+            p = next(profile for profile in self.settings.profiles if profile.name == r.active_mapping)
+        state = r.display_state
         duration = r.elapsed()
-        self.status.setText("●  " + STATES[r.state][0] + ("   " + duration if r.state == "running" else ""))
-        self.ball.set_status(r.state, p.name, p.hotkey or self.settings.current_key,
-                             p.interval_ms, duration, r.message)
+        self.status.setText("●  " + STATES[state][0] + ("   " + duration if state == "running" else ""))
+        self.ball.set_status(state, p.name, p.hotkey or self.settings.current_key,
+                             p.interval_ms, duration, r.message, MODES[p.mode])
 
     def _tick(self):
         if not self._listener_failed and not self.hotkeys.is_alive():
             self._listener_failed = True
             self.runtime.stop("全局热键监听中断，已停止宏。请重启工具。")
-        if self.runtime.state == "running":
+            if self.settings.ball_passthrough and self.ball.isVisible():
+                self.restore()
+        if self.runtime.display_state == "running":
             self._paint_status()
 
     def _save_position(self, x, y):
@@ -514,6 +709,10 @@ class MacroApp(QWidget):
     def collapse(self):
         if self._closing or self.ball.isVisible():
             return
+        if self._listener_failed and self.settings.ball_passthrough:
+            self.showNormal()
+            self._notice("热键监听已中断，无法收为穿透悬浮球。请重启工具。", True)
+            return
         self._paint_status()
         self.ball.show_at(self._position)
         self.hide()
@@ -522,6 +721,7 @@ class MacroApp(QWidget):
         self.ball.hide()
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, self.runtime.busy)
         self.showNormal()
+        self._reveal()
         self.raise_()
         if not self.runtime.busy:
             self.activateWindow()
@@ -538,7 +738,10 @@ class MacroApp(QWidget):
         self._closing = True
         self.clock.stop()
         self.ball.hide()
-        self.runtime.close()
+        try:
+            self.runtime.close()
+        except RuntimeError as exc:
+            QMessageBox.warning(self, "释放按键失败", str(exc))
         self.hotkeys.stop()
         event.accept()
         QApplication.quit()

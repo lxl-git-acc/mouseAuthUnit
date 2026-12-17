@@ -8,6 +8,7 @@ from PySide6.QtGui import QMouseEvent
 from PySide6.QtWidgets import QApplication
 
 from floating import FloatingBall, _bounded
+from profiles import default_settings
 
 
 class FloatingBallTests(unittest.TestCase):
@@ -85,6 +86,13 @@ class FloatingBallTests(unittest.TestCase):
         self.app.processEvents()
         self.assertEqual(log, ["toggle"])
 
+    def test_panic_while_click_is_still_held_discards_release(self):
+        point = self.ball.rect().center()
+        self.send_mouse(QEvent.MouseButtonPress, point, Qt.LeftButton, Qt.LeftButton)
+        self.ball.cancel_pending_click()
+        self.send_mouse(QEvent.MouseButtonRelease, point, Qt.LeftButton, Qt.NoButton)
+        self.assertFalse(self.ball._click.isActive())
+
     def test_double_click_only_restores_and_drag_only_moves(self):
         log = []
         self.ball.toggle_requested.connect(lambda: log.append("toggle"))
@@ -121,6 +129,76 @@ class FloatingBallTests(unittest.TestCase):
         screen = self.app.primaryScreen().availableGeometry()
         self.assertTrue(screen.contains(self.ball.geometry()))
         self.assertTrue(screen.contains(self.ball._details.geometry()))
+
+    def test_lock_discards_drag_but_preserves_click_and_menu(self):
+        settings = default_settings()
+        settings.ball_locked = True
+        self.ball.apply_settings(settings)
+        positions = []
+        self.ball.position_changed.connect(lambda x, y: positions.append((x, y)))
+        origin = self.ball.pos()
+        self.send_mouse(QEvent.MouseButtonPress, QPoint(33, 33), Qt.LeftButton, Qt.LeftButton)
+        self.send_mouse(QEvent.MouseMove, QPoint(93, 73), Qt.NoButton, Qt.LeftButton)
+        self.send_mouse(QEvent.MouseButtonRelease, QPoint(93, 73), Qt.LeftButton, Qt.NoButton)
+        self.assertEqual(self.ball.pos(), origin)
+        self.assertEqual(positions, [])
+        self.assertFalse(self.ball._click.isActive())
+        self.click()
+        self.assertTrue(self.ball._click.isActive())
+        self.click(Qt.RightButton)
+        self.assertTrue(self.ball._details.isVisible())
+
+    def test_passthrough_disables_pointer_actions_and_restores_window_flags(self):
+        settings = default_settings()
+        settings.ball_passthrough = True
+        self.click()
+        self.ball._show_details()
+        pos = self.ball.pos()
+        self.ball.apply_settings(settings)
+        self.assertTrue(self.ball.isVisible())
+        self.assertEqual(self.ball.pos(), pos)
+        self.assertFalse(self.ball._click.isActive())
+        self.assertTrue(self.ball.windowFlags() & Qt.WindowTransparentForInput)
+        self.assertTrue(self.ball.windowFlags() & Qt.WindowDoesNotAcceptFocus)
+        self.click()
+        self.click(Qt.RightButton)
+        self.assertFalse(self.ball._details.isVisible())
+        self.assertFalse(self.ball._click.isActive())
+        settings.float_key = ""
+        self.ball.apply_settings(settings)
+        self.assertFalse(self.ball.windowFlags() & Qt.WindowTransparentForInput)
+        self.assertTrue(self.ball.isVisible())
+        self.click(Qt.RightButton)
+        self.assertTrue(self.ball._details.isVisible())
+
+    def test_size_opacity_and_minimal_state_dot(self):
+        settings = default_settings()
+        settings.ball_opacity = 60
+        for size in (36, 52, 96):
+            settings.ball_size = size
+            self.ball.apply_settings(settings)
+            self.assertEqual(self.ball.width(), size)
+            self.assertEqual(self.ball.height(), size)
+            self.assertAlmostEqual(self.ball.windowOpacity(), 0.6, delta=0.01)
+            self.assertFalse(self.ball.grab().isNull())
+        settings.ball_minimal = True
+        self.ball.apply_settings(settings)
+        for state, color in (("idle", "#b5c7e2"), ("running", "#31e2ad"), ("error", "#ff8393")):
+            self.ball.set_status(state, "语音", "Mouse5", 0, "", "")
+            image = self.ball.grab().toImage()
+            self.assertEqual(image.pixelColor(image.rect().center()).name(), color)
+            self.assertEqual(image.pixelColor(image.width() // 2, 3).alpha(), 0)
+
+    def test_mode_specific_menu_labels_and_status_updates(self):
+        for mode, expected in (("单次执行", "执行一次"), ("按住执行", "试运行一次"),
+                               ("按住映射", "点按一次"), ("开关循环", "启动当前配置")):
+            self.ball.set_status("idle", "语音", "Mouse5", 100, "", "", mode)
+            detail = self.ball._details
+            self.assertIn(mode, detail.note.text())
+            self.assertEqual("100 ms" in detail.note.text(), mode != "按住映射")
+            self.assertEqual(detail.toggle.text(), expected)
+        self.ball.set_status("running", "语音", "Mouse5", 100, "", "", "按住映射")
+        self.assertEqual(detail.toggle.text(), "停止全部")
 
 
 if __name__ == "__main__":

@@ -32,6 +32,45 @@ def _bounded(point: QPoint, area: QRect, widget: QWidget) -> QPoint:
     )
 
 
+def draw_ball(painter: QPainter, size: int, minimal: bool, state: str, name: str, key: str):
+    """Draw the overlay and settings preview in the same 68 px coordinate system."""
+    label, ring, _ = _STATES[state]
+    painter.setRenderHint(QPainter.Antialiasing)
+    painter.scale(size / 68, size / 68)
+    if minimal:
+        painter.setBrush(QColor(ring))
+        painter.setPen(QPen(QColor("#111e36"), 4))
+        painter.drawEllipse(QRect(19, 19, 30, 30))
+        return
+
+    background = QRadialGradient(23, 10, 53)
+    background.setColorAt(0, QColor("#465672"))
+    background.setColorAt(1, QColor("#111e36"))
+    painter.setBrush(background)
+    painter.setPen(QPen(QColor("#e0e9ff"), 2))
+    painter.drawEllipse(QRect(1, 1, 66, 66))
+    painter.setBrush(Qt.NoBrush)
+    painter.setPen(QPen(QColor(ring), 3))
+    painter.drawEllipse(QRect(6, 6, 56, 56))
+    # Below 52 px the ring conveys state so the key can stay legible.
+    compact = size < 52
+    font = QFont("Microsoft YaHei UI")
+    font.setWeight(QFont.DemiBold)
+    font.setPixelSize(21 if compact else 17)
+    if key in {"Mouse4", "Mouse5"}:
+        key = "M" + key[-1]
+    if not key or QFontMetrics(font).horizontalAdvance(key) > 44:
+        key = name[:2]
+    painter.setFont(font)
+    painter.setPen(QColor("#ffffff"))
+    painter.drawText(QRect(8, 19, 52, 30) if compact else QRect(8, 14, 52, 22), Qt.AlignCenter, key)
+    if not compact:
+        font.setPixelSize(12)
+        painter.setFont(font)
+        painter.setPen(QColor(ring))
+        painter.drawText(QRect(8, 36, 52, 17), Qt.AlignCenter, label)
+
+
 class _Details(QWidget):
     """The hover card doubles as the right-click menu."""
 
@@ -131,7 +170,7 @@ class _Details(QWidget):
             self.profiles.addItem(item)
         self.profiles.setFixedHeight(min(6, len(profiles)) * 31)
 
-    def refresh(self, state, name, key, interval, message):
+    def refresh(self, state, name, key, interval, message, mode_label):
         label, ring, ink = _STATES[state]
         self.key.setText(key or "未绑定")
         # A longer chord must leave enough space for the profile and emergency action.
@@ -143,8 +182,14 @@ class _Details(QWidget):
         self.name.setText(self.name.fontMetrics().elidedText(name, Qt.ElideRight, max(35, room)))
         self.status.setText("●  " + ("执行异常" if state == "error" else label))
         self.status.setStyleSheet(f"color: {ring if self.dark else ink};")
-        self.note.setText(message or f"{interval} ms 间隔  ·  顺序循环")
-        self.toggle.setText("启动当前配置" if state in ("idle", "error") else "停止当前配置")
+        info = mode_label if mode_label == "按住映射" else f"{interval} ms 间隔  ·  {mode_label}"
+        self.note.setText(message or info)
+        start = {
+            "单次执行": "执行一次",
+            "按住执行": "试运行一次",
+            "按住映射": "点按一次",
+        }.get(mode_label, "启动当前配置")
+        self.toggle.setText(start if state in ("idle", "error") else "停止全部")
         for row in range(self.profiles.count()):
             if self.profiles.item(row).data(Qt.UserRole) == name:
                 self.profiles.setCurrentRow(row)
@@ -171,6 +216,7 @@ class FloatingBall(QWidget):
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setFixedSize(68, 68)
         self.setCursor(Qt.OpenHandCursor)
+        self._locked = self._minimal = self._passthrough = False
         self._press = None
         self._dragging = False
         self._details = _Details(self)
@@ -189,7 +235,7 @@ class FloatingBall(QWidget):
         d.profiles.itemClicked.connect(
             lambda item: self._invoke(self.profile_requested, item.data(Qt.UserRole))
         )
-        self._status = ("idle", "默认配置", "", 200, "")
+        self._status = ("idle", "默认配置", "", 200, "", "顺序循环")
         self.configure([], "Pause", False, False)
         app = QApplication.instance()
         for screen in app.screens():
@@ -203,6 +249,10 @@ class FloatingBall(QWidget):
     def cancel_pending_click(self):
         """Call on global emergency stops, even when the engine was already idle."""
         self._click.stop()
+        # A button that is still down must not arm a fresh timer after panic.
+        if self._press is not None and not self._dragging:
+            self._press = None
+            self.setCursor(Qt.PointingHandCursor if self._locked else Qt.OpenHandCursor)
 
     def _invoke(self, signal, *args):
         self.cancel_pending_click()
@@ -216,9 +266,30 @@ class FloatingBall(QWidget):
         self._details.refresh(*self._status)
         self._place_details()
 
-    def set_status(self, state: str, name: str, hotkey: str, interval: int, elapsed: str, message: str):
+    def apply_settings(self, settings):
+        self.cancel_pending_click()
+        self._press = None
+        self._locked = settings.ball_locked
+        self._minimal = settings.ball_minimal
+        passthrough = settings.ball_passthrough and bool(settings.float_key)
+        if passthrough != self._passthrough:
+            # Changing native window flags hides the widget and may reset its position.
+            visible, position = self.isVisible(), self.pos()
+            self._passthrough = passthrough
+            self.setWindowFlag(Qt.WindowTransparentForInput, passthrough)
+            self.move(position)
+            if visible:
+                self.show()
+        self.setFixedSize(settings.ball_size, settings.ball_size)
+        self.setWindowOpacity(settings.ball_opacity / 100)
+        self.setCursor(Qt.PointingHandCursor if self._locked else Qt.OpenHandCursor)
+        self._reposition()
+        self.update()
+
+    def set_status(self, state: str, name: str, hotkey: str, interval: int, elapsed: str, message: str,
+                   mode_label: str = "顺序循环"):
         self._details.clock.setText(elapsed if state == "running" else "")
-        new_status = (state, name, hotkey, interval, message)
+        new_status = (state, name, hotkey, interval, message, mode_label)
         if self._status == new_status:
             return
         self.cancel_pending_click()
@@ -259,6 +330,8 @@ class FloatingBall(QWidget):
         d.move(_bounded(QPoint(x, ball.center().y() - d.height() // 2), area, d))
 
     def _show_details(self, expanded=False):
+        if self._passthrough:
+            return
         self._dismiss.stop()
         self._details.expand(expanded)
         self._details.show()
@@ -269,7 +342,7 @@ class FloatingBall(QWidget):
         self._dismiss.stop()
         self._details.hide()
         self._press = None
-        self.setCursor(Qt.OpenHandCursor)
+        self.setCursor(Qt.PointingHandCursor if self._locked else Qt.OpenHandCursor)
         super().hideEvent(event)
 
     def enterEvent(self, event):
@@ -281,6 +354,8 @@ class FloatingBall(QWidget):
         self._dismiss.start()
 
     def mousePressEvent(self, event):
+        if self._passthrough:
+            return
         self.cancel_pending_click()
         if event.button() == Qt.RightButton:
             self._show_details(True)
@@ -288,7 +363,8 @@ class FloatingBall(QWidget):
             self._press = event.globalPosition().toPoint()
             self._offset = self._press - self.pos()
             self._dragging = False
-            self.setCursor(Qt.ClosedHandCursor)
+            if not self._locked:
+                self.setCursor(Qt.ClosedHandCursor)
 
     def mouseMoveEvent(self, event):
         if self._press is None:
@@ -298,15 +374,17 @@ class FloatingBall(QWidget):
             return
         self._dragging = True
         self._details.hide()
-        self.move(_bounded(point - self._offset, self._area(point), self))
+        if not self._locked:
+            self.move(_bounded(point - self._offset, self._area(point), self))
 
     def mouseReleaseEvent(self, event):
         if event.button() != Qt.LeftButton or self._press is None:
             return
         self._press = None
-        self.setCursor(Qt.OpenHandCursor)
+        self.setCursor(Qt.PointingHandCursor if self._locked else Qt.OpenHandCursor)
         if self._dragging:
-            self.position_changed.emit(self.x(), self.y())
+            if not self._locked:
+                self.position_changed.emit(self.x(), self.y())
         elif self._click_toggle:
             # A left double click must restore the window without toggling the macro.
             self._click.start(QApplication.doubleClickInterval())
@@ -314,38 +392,12 @@ class FloatingBall(QWidget):
             self._show_details()
 
     def mouseDoubleClickEvent(self, event):
-        if event.button() == Qt.LeftButton:
+        if not self._passthrough and event.button() == Qt.LeftButton:
             self._press = None
             self._invoke(self.restore_requested)
 
     def paintEvent(self, event):
-        state, name, key, _, _ = self._status
-        label, ring, _ = _STATES[state]
+        state, name, key = self._status[:3]
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing)
-        background = QRadialGradient(23, 10, 53)
-        background.setColorAt(0, QColor("#465672"))
-        background.setColorAt(1, QColor("#111e36"))
-        painter.setBrush(background)
-        painter.setPen(QPen(QColor("#e0e9ff"), 2))
-        painter.drawEllipse(self.rect().adjusted(1, 1, -1, -1))
-        painter.setBrush(Qt.NoBrush)
-        painter.setPen(QPen(QColor(ring), 3))
-        painter.drawEllipse(self.rect().adjusted(6, 6, -6, -6))
-        # Long chord names cannot fit in the disc. Show a profile mnemonic
-        # instead, retaining the full chord on the hover card.
-        font = QFont("Microsoft YaHei UI")
-        font.setWeight(QFont.DemiBold)
-        font.setPixelSize(17)
-        if key in {"Mouse4", "Mouse5"}:
-            key = "M" + key[-1]
-        if not key or QFontMetrics(font).horizontalAdvance(key) > 44:
-            key = name[:2]
-        painter.setFont(font)
-        painter.setPen(QColor("#ffffff"))
-        painter.drawText(QRect(8, 14, 52, 22), Qt.AlignCenter, key)
-        font.setPixelSize(12)
-        painter.setFont(font)
-        painter.setPen(QColor(ring))
-        painter.drawText(QRect(8, 36, 52, 17), Qt.AlignCenter, label)
+        draw_ball(painter, self.width(), self._minimal, state, name, key)
         painter.end()

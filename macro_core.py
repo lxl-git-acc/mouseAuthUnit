@@ -172,7 +172,7 @@ def find_reserved_keys(actions: Iterable[Action], reserved: set[str]) -> set[str
 
 
 class MacroEngine:
-    """Run parsed actions repeatedly on a background thread."""
+    """Run a sequence once or until stopped on a background thread."""
 
     def __init__(
         self,
@@ -190,7 +190,7 @@ class MacroEngine:
         thread = self._thread
         return thread is not None and thread.is_alive()
 
-    def start(self, actions: Iterable[Action], interval_ms: int) -> bool:
+    def start(self, actions: Iterable[Action], interval_ms: int, *, once: bool = False) -> bool:
         action_list = list(actions)
         if not action_list:
             raise ValueError("actions must not be empty")
@@ -203,7 +203,7 @@ class MacroEngine:
             self._stop_event.clear()
             self._thread = threading.Thread(
                 target=self._run,
-                args=(action_list, interval_ms),
+                args=(action_list, interval_ms, once),
                 name="macro-worker",
                 daemon=True,
             )
@@ -218,20 +218,40 @@ class MacroEngine:
         if thread and thread is not threading.current_thread():
             thread.join(timeout)
 
-    def _run(self, actions: list[Action], interval_ms: int) -> None:
+    def _execute(self, action: Action) -> None:
+        if action.kind != "text":
+            self._execute_action(action)
+            return
+        # Keep typing interruptible, without inserting an interval between chunks.
+        text = str(action.value)
+        for offset in range(0, len(text), 8):
+            if self._stop_event.is_set():
+                return
+            self._execute_action(Action("text", text[offset:offset + 8]))
+
+    def _run(self, actions: list[Action], interval_ms: int, once: bool) -> None:
         error: str | None = None
         try:
+            has_delay = any(
+                int(action.value) if action.kind == "wait" else interval_ms
+                for action in actions
+            )
             while not self._stop_event.is_set():
-                for action in actions:
+                for index, action in enumerate(actions):
                     if self._stop_event.is_set():
-                        break
+                        return
                     if action.kind == "wait":
-                        if self._stop_event.wait(int(action.value) / 1000):
-                            break
+                        delay = int(action.value)
                     else:
-                        self._execute_action(action)
-                        if interval_ms and self._stop_event.wait(interval_ms / 1000):
-                            break
+                        self._execute(action)
+                        delay = 0 if once and index == len(actions) - 1 else interval_ms
+                    if delay and self._stop_event.wait(delay / 1000):
+                        return
+                if once:
+                    return
+                if not has_delay:
+                    # A zero-interval loop (including wait:0) must yield to stop.
+                    self._stop_event.wait(0.001)
         except Exception as exc:  # Keep failures from silently killing the worker.
             error = str(exc) or exc.__class__.__name__
         finally:

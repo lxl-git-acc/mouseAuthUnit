@@ -12,6 +12,28 @@ from profiles import (
 
 
 class ProfileValidationTests(unittest.TestCase):
+    def test_mapping_is_one_key_or_chord_and_needs_a_releasable_trigger(self):
+        p = Profile("按住", "Mouse5", sequence="ctrl+v", mode="hold")
+        s = Settings([p], p.name)
+        validate(s)
+        for source in ("mouse:left", "wait:1", "text:x", "hold:w", "v\ng"):
+            p.sequence = source
+            with self.subTest(source=source), self.assertRaisesRegex(ValueError, "按住映射"):
+                validate(s)
+        p.sequence, p.hotkey, s.panic_key = "v", "Pause", "F9"
+        for mode in ("hold", "repeat"):
+            p.mode = mode
+            with self.assertRaisesRegex(ValueError, "Pause"):
+                validate(s)
+
+    def test_one_shot_has_no_cross_loop_conflicts(self):
+        p = Profile("A", "Ctrl+Alt+1", sequence="1\nhold:ctrl+alt", mode="once")
+        s = Settings([p], "A")
+        validate(s)
+        p.mode = "repeat"
+        with self.assertRaisesRegex(ValueError, "冲突"):
+            validate(s)
+
     def test_optional_bindings_and_assignment_after_ten(self):
         settings = default_settings()
         self.assertEqual(bindings(settings), {
@@ -105,7 +127,7 @@ class ProfileStorageTests(unittest.TestCase):
         self.assertEqual(self.path.read_bytes(), before)
         save_config(migrated)
         data = json.loads(self.path.read_text(encoding="utf-8"))
-        self.assertEqual(data["version"], 3)
+        self.assertEqual(data["version"], 4)
         self.assertNotIn("load_warning", data)
         self.assertEqual(load_config(), migrated)
 
@@ -119,7 +141,45 @@ class ProfileStorageTests(unittest.TestCase):
         self.assertEqual(bindings(settings), {"panic": "F12", "profile:A": "F1", "profile:B": "F11"})
         validate(settings)
 
-    def test_v3_roundtrip_and_position_are_independent(self):
+    def test_v3_keeps_toggle_and_preferences_then_v4_roundtrips(self):
+        self.write({"version": 3, "panic_key": "F10", "current_key": "Mouse4",
+                    "exclusive": False, "theme": "dark", "click_toggle": True,
+                    "profiles": [{"name": "A", "sequence": "v", "hotkey": "F8"}]})
+        original = self.path.read_bytes()
+        s = load_config()
+        self.assertEqual(self.path.read_bytes(), original)
+        self.assertEqual(s, Settings([Profile("A", "F8", 200, "v", "toggle")], "A",
+                                     panic_key="F10", current_key="Mouse4", exclusive=False,
+                                     theme="dark", click_toggle=True))
+        s.profiles[0].mode = "hold"
+        s.ball_size, s.ball_opacity = 51, 43
+        s.ball_minimal = s.ball_passthrough = s.ball_locked = s.sound = True
+        save_config(s)
+        self.assertEqual(load_config(), s)
+
+    def test_invalid_overlay_or_mode_cannot_activate_on_load(self):
+        s = default_settings()
+        s.ball_passthrough = True
+        s.float_key = ""
+        with self.assertRaisesRegex(ValueError, "穿透"):
+            validate(s)
+        s.float_key = "F9"
+        save_config(s)
+        raw = json.loads(self.path.read_text(encoding="utf-8"))
+        self.write(dict(raw, float_key="Pause"))
+        recovered = load_config()
+        self.assertFalse(recovered.ball_passthrough)
+        self.assertIn("穿透", recovered.load_warning)
+        for attr, value in (("ball_size", 0), ("ball_opacity", 101), ("sound", "1")):
+            self.write({**raw, attr: value})
+            with self.assertRaises(ValueError):
+                load_config()
+        raw["profiles"][0]["mode"] = "broken"
+        self.write(raw)
+        with self.assertRaisesRegex(ValueError, "模式"):
+            load_config()
+
+    def test_v4_roundtrip_and_position_are_independent(self):
         settings = Settings([Profile(f"方案 {n}") for n in range(15)], "方案 14",
                             panic_key="Mouse5", current_key="Mouse4", theme="dark", click_toggle=True)
         save_config(settings)

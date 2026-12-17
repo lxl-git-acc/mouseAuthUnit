@@ -8,19 +8,23 @@ import re
 from PySide6.QtCore import QByteArray, QRect, QSize, Qt
 from PySide6.QtGui import (
     QColor, QFont, QIcon, QPainter, QPixmap, QSyntaxHighlighter, QTextCharFormat,
+    QTextCursor, QTextFormat,
 )
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
-    QFrame, QHBoxLayout, QLabel, QPlainTextEdit, QPushButton, QVBoxLayout, QWidget,
+    QCheckBox, QComboBox, QFrame, QHBoxLayout, QLabel, QPlainTextEdit, QPushButton, QSpinBox, QTextEdit,
+    QVBoxLayout, QWidget,
 )
+
+from profiles import MODES
 
 
 def palette(dark: bool) -> dict[str, str]:
-    light = ("#ffffff", "#f4f7fc", "#f8faff", "#1b2845", "#50617e", "#667592",
-             "#dce3ef", "#345cec", "#eaf0ff", "#bf3447", "#fff1f2", "#087955",
+    light = ("#ffffff", "#f6f8fc", "#fafbfe", "#18233a", "#465573", "#62708a",
+             "#dce2ec", "#2956d5", "#e7efff", "#bd3042", "#fff1f2", "#087955",
              "#e4f8f1", "#95540e", "#fff1d8", "#7e49c8", "#047c78")
-    night = ("#1c2231", "#171d2b", "#141b2b", "#eff3fc", "#ced9eb", "#a1b1cd",
-             "#354159", "#96b5ff", "#263658", "#ff94a2", "#422435", "#5be4b8",
+    night = ("#1c2230", "#171d29", "#151b27", "#f0f3fb", "#d0d8e9", "#a1afc7",
+             "#364054", "#98b9ff", "#283b60", "#ff94a2", "#422435", "#5be4b8",
              "#153c38", "#ffbe67", "#463826", "#c7a0ff", "#65dfcd")
     return dict(zip(
         "paper side well ink text muted line blue tint red rose green mint amber cream purple teal".split(),
@@ -35,8 +39,17 @@ _ICONS = {
     "text": '<path d="M4 7V4h16v3M12 4v16M8 20h8"/>',
     "orb": '<circle cx="15" cy="15" r="6.7"/><path d="M3 3l5 5M3 9h6V3M12 14a3 3 0 0 1 3-2"/>',
     "minus": '<path d="M5 12h14"/>',
+    "chevron": '<path d="m6 9 6 6 6-6"/>',
+    "book": '<path d="M12 6Q7 3 2 5v14q5-2 10 1 5-3 10-1V5q-5-2-10 1v14"/>',
+    "undo": '<path d="M9 5 4 10l5 5M4 10h11a5 5 0 0 1 0 10h-4"/>',
+    "redo": '<path d="m15 5 5 5-5 5m5-5H9a5 5 0 0 0 0 10h4"/>',
+    "alert": '<circle cx="12" cy="12" r="9"/><path d="M12 7v6m0 4h.01"/>',
+    "pause": '<circle cx="12" cy="12" r="9"/><path d="M9 9v6m6-6v6"/>',
+    "hold": '<rect x="4" y="4" width="16" height="16" rx="4"/><path d="M12 7v7m-3-3 3 3 3-3M9 17h6"/>',
+    "repeat": '<path d="M19 9a8 8 0 1 0 0 6M19 4v5h-5m-4 0 4 3-4 3z"/>',
     "close": '<path d="M5 5l14 14M5 19L19 5"/>',
     "plus": '<path d="M4 12h16M12 4v16"/>',
+    "copy": '<rect x="8" y="8" width="13" height="13" rx="2"/><path d="M15 5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2"/>',
     "edit": '<path d="M3 21l5-1L21 7q1-1-1-3t-3-1L4 16l-1 5ZM14 6l4 4"/>',
     "time": '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
     "loop": '<path d="M3 11V9a4 4 0 0 1 4-4h13l-3-3M20 5l-3 3M21 13v2a4 4 0 0 1-4 4H4l3 3M4 19l3-3"/>',
@@ -117,7 +130,8 @@ def refresh_icons(parent, colors):
         glyph = btn.property("glyph")
         if glyph:
             tone = {"primary": "#ffffff", "float": colors["blue"], "panic": colors["red"],
-                    "flat": colors["muted"]}.get(btn.objectName(), colors["text"])
+                    "flat": colors["muted"], "referenceToggle": colors["blue"],
+                    "exit": colors["muted"]}.get(btn.objectName(), colors["text"])
             btn.setIcon(icon(glyph, tone))
 
 
@@ -130,9 +144,12 @@ def styles(c: dict[str, str]) -> str:
         #sidebar {background:%(side)s; border-right:1px solid %(line)s;}
         #header {background:transparent; border:0; border-bottom:1px solid %(line)s;}
         #footer {background:transparent; border:0; border-top:1px solid %(line)s;}
+        #divider {background:%(line)s;}
         QLabel {background:transparent; border:none;}
         #brand {font-size:16px; font-weight:650;}
         #title {font-size:22px; font-weight:650;}
+        #sectionTitle {font-size:14px;font-weight:600;color:%(ink)s;}
+        #itemCount {color:%(muted)s;font-size:12px;padding:1px 5px;}
         #label {font-size:13px; color:%(text)s; font-weight:600;}
         #muted {font-size:12px; color:%(muted)s;}
         #note {font-size:13px; color:%(muted)s;}
@@ -143,21 +160,36 @@ def styles(c: dict[str, str]) -> str:
         }
         QPushButton:hover {background:%(tint)s; color:%(blue)s; border-color:%(blue)s;}
         QPushButton:pressed {background:%(side)s;}
-        QPushButton#primary {background:#355fec;color:white;border-color:#355fec;font-weight:600;padding:9px 19px;}
-        QPushButton#primary:hover {background:#254eda;}
+        QPushButton#primary {background:#345ee8;color:white;border-color:#345ee8;font-weight:600;padding:9px 18px;}
+        QPushButton#primary:hover {background:#284ed6;}
+        QPushButton#primary:pressed {background:#1d3fb9;}
+        QPushButton#primary:disabled {background:%(side)s;color:%(muted)s;border-color:%(line)s;}
         QPushButton#panic {color:%(red)s;border:1px solid %(red)s;}
         QPushButton#panic:hover {background:%(rose)s;}
-        QPushButton#float {background:%(tint)s;color:%(blue)s;border:none;font-size:13px;padding:6px 12px;}
-        QPushButton#float:hover {border:1px solid %(blue)s;}
+        QPushButton#float {background:%(tint)s;color:%(blue)s;border:1px solid transparent;font-size:13px;padding:5px 12px;}
+        QPushButton#float:hover {border-color:%(blue)s;}
         QPushButton#flat,QPushButton#exit,QPushButton#hint {
-            color:%(muted)s; background:transparent; border:none; padding:2px; font-size:13px;
+            color:%(muted)s; background:transparent; border:1px solid transparent; padding:2px; font-size:13px;
         }
         QPushButton#flat:hover,QPushButton#hint:hover {background:%(tint)s;color:%(blue)s;}
-        QPushButton#exit:hover {background:%(rose)s;}
+        QPushButton#exit:hover {background:%(rose)s;color:%(red)s;}
+        QPushButton#referenceToggle,QPushButton#tool {
+            background:transparent;border:1px solid transparent;padding:3px 7px;
+            color:%(blue)s;font-size:13px;border-radius:6px;
+        }
+        QPushButton#tool {color:%(text)s;}
+        QPushButton#tool:hover,QPushButton#referenceToggle:hover,QPushButton#referenceToggle:checked {
+            background:%(tint)s;color:%(blue)s;
+        }
+        QPushButton#tool:disabled {color:%(muted)s;}
         QPushButton#binding {text-align:left;color:%(ink)s;}
-        QPushButton#profile {min-height:53px; padding:0; border:0;}
+        QPushButton#binding:disabled,QComboBox:disabled,QSpinBox:disabled {
+            color:%(muted)s;background:%(side)s;
+        }
+        QPushButton#profile {padding:0; border:0;min-height:60px;}
         QPushButton:disabled {color:%(muted)s; background:transparent;}
         QLineEdit,QSpinBox,QComboBox {color:%(ink)s; selection-background-color:#355fec;selection-color:white;}
+        QComboBox::drop-down {border:none;width:28px;}
         QLineEdit:focus,QSpinBox:focus,QComboBox:focus,QPushButton:focus {border:1px solid %(blue)s;}
         QComboBox QAbstractItemView {background:%(paper)s;color:%(ink)s;selection-background-color:%(tint)s;selection-color:%(blue)s;}
         QScrollArea,QScrollArea>QWidget>QWidget {background:transparent;border:0;}
@@ -166,12 +198,85 @@ def styles(c: dict[str, str]) -> str:
         QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical {height:0;}
         QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical {background:none;}
         QFrame#editor {background:%(well)s; border:1px solid %(line)s; border-radius:9px;}
+        QFrame#editor[active="true"] {border-color:%(blue)s;}
+        QFrame#reference {background:%(side)s;border:1px solid %(line)s;border-radius:9px;}
+        QPushButton#section {font-size:12px;border:1px solid transparent;border-radius:5px;
+            padding:3px 4px;background:transparent;color:%(muted)s;}
+        QPushButton#section:hover {color:%(blue)s;}
+        QPushButton#section:checked {background:%(paper)s;color:%(blue)s;border-color:%(line)s;font-weight:600;}
+        QPushButton#snippet {background:transparent;border:1px solid transparent;min-height:23px;padding:0;}
+        QPushButton#snippet:hover,QPushButton#snippet:focus {background:%(tint)s;border-color:%(line)s;}
+        QPushButton#snippet:pressed {border-color:%(blue)s;}
+        QLabel#refName {font-size:12px;color:%(text)s;}
+        QLabel#refCode {font:13px 'Consolas';color:%(blue)s;}
+        QLabel#refCode:disabled,QLabel#refName:disabled,QPushButton#mouseKey:disabled {color:%(muted)s;}
+        QLabel#refNote {padding:3px 7px;color:%(muted)s;font-size:12px;}
+        QLabel#refDetail {font-size:12px;color:%(muted)s;padding-bottom:6px;}
+        QPushButton#mouseKey {color:%(blue)s;font-size:12px;border-radius:5px;padding:2px 6px;}
+        QPushButton#mouseKey:hover {border-color:%(blue)s;background:%(tint)s;}
         QFrame#codefoot {border-top:1px solid %(line)s;}
         QPlainTextEdit {background:%(well)s;border:none;font:16px 'Consolas';selection-background-color:#355fec;selection-color:white;}
         QCheckBox {spacing:8px;}
         QCheckBox::indicator {width:16px;height:16px;border:1px solid %(muted)s;background:%(paper)s;border-radius:5px;}
-        QCheckBox::indicator:checked {border:3px solid %(blue)s; background:%(blue)s;}
+        QCheckBox::indicator:checked {border:1px solid #355fec;background:#355fec;}
+        QCheckBox::indicator:hover {border-color:%(blue)s;}
+        QCheckBox::indicator:disabled {border-color:%(line)s;background:%(side)s;}
+        QCheckBox::indicator:checked:disabled {background:%(muted)s;}
     """ % c
+
+
+class CheckBox(QCheckBox):
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if self.isChecked():
+            p = QPainter(self)
+            icon("check", "#ffffff", 16).paint(p, 1, (self.height()-16)//2, 16, 16)
+            p.end()
+
+
+class ChoiceBox(QComboBox):
+    def wheelEvent(self, event):
+        if self.view().isVisible():
+            super().wheelEvent(event)
+        else:
+            event.ignore()
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        painter = QPainter(self)
+        icon("chevron", self.palette().text().color().name()).paint(
+            painter, self.width() - 28, (self.height() - 16) // 2, 16, 16)
+        painter.end()
+
+
+class IntervalBox(QSpinBox):
+    def wheelEvent(self, event):
+        if self.hasFocus():
+            super().wheelEvent(event)
+        else:
+            event.ignore()
+
+
+class StatusText(QLabel):
+    """Use available space after buttons resize, keeping full text on hover."""
+
+    def __init__(self):
+        super().__init__()
+        self.setTextFormat(Qt.PlainText)
+        self.setObjectName("note")
+
+    def show_message(self, message):
+        self.setToolTip(message)
+        self.setAccessibleName(message)
+        self._fit()
+
+    def _fit(self):
+        line = self.toolTip().replace("\n", "  ")
+        self.setText(self.fontMetrics().elidedText(line, Qt.ElideRight, self.width()))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._fit()
 
 
 class TitleBar(QFrame):
@@ -188,12 +293,11 @@ class ProfileButton(QPushButton):
     def __init__(self, profile, selected: bool, colors: dict[str, str]):
         super().__init__()
         self.setObjectName("profile")
+        self.profile = profile
         self.name, self.key = profile.name, profile.hotkey or "未绑定"
         self.colors = colors
         self.selected = selected
-        self.glyph = "click" if "mouse:" in profile.sequence else (
-            "text" if "text:" in profile.sequence else "key")
-        self.setFixedHeight(53)
+        self.setFixedHeight(60)
         self.setMinimumWidth(0)
         self.setToolTip(f"{self.name}   ·   {self.key}")
         self.setAccessibleName(self.toolTip())
@@ -204,29 +308,36 @@ class ProfileButton(QPushButton):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         c = self.colors
-        tone = c["blue"] if self.selected else c["text"]
+        tone = c["blue"] if self.selected else c["ink"]
         rect = self.rect().adjusted(1, 1, -1, -1)
         if self.selected or (self.isEnabled() and (self.underMouse() or self.hasFocus())):
-            p.setBrush(QColor(c["tint"]))
-            p.setPen(QColor(c["line"]))
+            p.setBrush(QColor(c["tint"] if self.selected else c["paper"]))
+            p.setPen(QColor(c["blue"]) if self.hasFocus() else Qt.NoPen)
             p.drawRoundedRect(rect, 9, 9)
-        icon(self.glyph, tone).paint(p, 12, 17, 18, 18)
+        if self.selected:
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(c["blue"]))
+            p.drawRoundedRect(QRect(2, 17, 3, 26), 1.5, 1.5)
+        mode = self.profile.mode
+        glyph = {"toggle": "loop", "repeat": "repeat", "once": "play", "hold": "hold"}[mode]
+        icon(glyph, tone).paint(p, 13, 20, 20, 20)
         font = self.font()
         font.setPixelSize(12)
         p.setFont(font)
-        key_width = p.fontMetrics().horizontalAdvance(self.key) + 14
-        key_rect = QRect(self.width()-key_width-10, 15, key_width, 24)
-        if self.width() - key_width < 113:
-            key_rect = QRect(39, 26, self.width()-48, 22)
-            text_rect = QRect(39, 3, self.width()-48, 24)
-        else:
+        alignment = Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft
+        key_width = min(p.fontMetrics().horizontalAdvance(self.key) + 14, self.width()-116)
+        key_rect = QRect(self.width()-key_width-10, 30, key_width, 21)
+        if self.profile.hotkey:
             p.setBrush(QColor(c["paper"]))
             p.setPen(QColor(c["line"]))
-            p.drawRoundedRect(key_rect, 5, 5)
-            text_rect = QRect(39, 0, key_rect.x()-44, self.height())
+            p.drawRoundedRect(key_rect, 4, 4)
+        p.setPen(QColor(c["muted"]))
+        p.drawText(QRect(43, 30, 60, 21), alignment, MODES[mode])
+        p.setPen(QColor(tone if self.profile.hotkey else c["muted"]))
+        p.drawText(key_rect, Qt.AlignmentFlag.AlignCenter,
+                   p.fontMetrics().elidedText(self.key, Qt.ElideMiddle, max(1, key_width-6)))
+        text_rect = QRect(43, 7, self.width()-56, 22)
         p.setPen(QColor(tone))
-        alignment = Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft
-        p.drawText(key_rect, alignment if key_rect.x() == 39 else Qt.AlignmentFlag.AlignCenter, self.key)
         font.setPixelSize(14)
         font.setWeight(QFont.Weight.DemiBold if self.selected else QFont.Weight.Normal)
         p.setFont(font)
@@ -292,18 +403,91 @@ class ActionEditor(QPlainTextEdit):
         self.syntax = Syntax(self.document(), self.colors)
         self.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
         self.setTabChangesFocus(True)
-        self.setMinimumHeight(130)
+        self.setMinimumHeight(100)
+        self.setMinimumWidth(120)
         self.document().setDocumentMargin(11)
         self.setPlaceholderText("每行一个动作，例如 mouse:left")
         self.setAccessibleName("动作序列")
         self.gutter = Gutter(self)
         self.setViewportMargins(42, 0, 0, 0)
         self.updateRequest.connect(lambda *_: self.gutter.update())
+        self.cursorPositionChanged.connect(self._highlight)
+
+    def insert_example(self, code: str, mapping: bool = False):
+        """Insert whole lines without splitting an action or clearing undo history."""
+        if self.isReadOnly():
+            return
+        cursor = self.textCursor()
+        cursor.beginEditBlock()
+        if mapping:
+            # Replace action lines only. Preserve notes and keep the new key selected.
+            lines = self.toPlainText().split("\n")
+            actions = [i for i, line in enumerate(lines) if line.strip() and not line.lstrip().startswith("#")]
+            if not actions and lines[-1].strip():
+                lines.append("")
+            target = actions[0] if actions else len(lines) - 1
+            for index in reversed(actions[1:]):
+                del lines[index]
+            lines[target] = code
+            cursor.select(QTextCursor.Document)
+            cursor.insertText("\n".join(lines))
+            cursor.setPosition(self.document().findBlockByNumber(target).position())
+            cursor.movePosition(QTextCursor.EndOfBlock)
+        else:
+            cursor.clearSelection()
+            if cursor.block().text().strip():
+                cursor.movePosition(QTextCursor.EndOfBlock)
+                cursor.insertBlock()
+            else:
+                cursor.movePosition(QTextCursor.StartOfBlock)
+                cursor.movePosition(QTextCursor.EndOfBlock, QTextCursor.KeepAnchor)
+            cursor.insertText(code)
+        cursor.endEditBlock()
+        if not code.startswith("mouse:"):
+            value = code.split(":", 1)[-1]
+            cursor.movePosition(QTextCursor.Left, QTextCursor.KeepAnchor, len(value))
+        self.setTextCursor(cursor)
+        self.setFocus()
+        self.ensureCursorVisible()
+
+    def _highlight(self):
+        if not self.hasFocus() or self.isReadOnly():
+            self.setExtraSelections([])
+            return
+        line = QTextEdit.ExtraSelection()
+        line.cursor = self.textCursor()
+        line.cursor.clearSelection()
+        line.format.setProperty(QTextFormat.FullWidthSelection, True)
+        line.format.setBackground(QColor(self.colors["tint"]))
+        self.setExtraSelections([line])
+
+    def _focus_changed(self):
+        container = self.parentWidget()
+        if container and container.objectName() == "editor":
+            container.setProperty("active", self.hasFocus() and not self.isReadOnly())
+            container.style().unpolish(container)
+            container.style().polish(container)
+            container.update()
+        self._highlight()
+
+    def setReadOnly(self, read_only):
+        if self.isReadOnly() != read_only:
+            super().setReadOnly(read_only)
+            self._focus_changed()
+
+    def focusInEvent(self, event):
+        super().focusInEvent(event)
+        self._focus_changed()
+
+    def focusOutEvent(self, event):
+        super().focusOutEvent(event)
+        self._focus_changed()
 
     def set_colors(self, colors):
         self.colors = self.syntax.colors = colors
         self.syntax.rehighlight()
         self.gutter.update()
+        self._highlight()
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
