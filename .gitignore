@@ -1,0 +1,26 @@
+# Local environment and test caches
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.coverage
+
+# PyInstaller output
+/build/
+/dist/
+*.spec
+
+# Local settings and secrets
+.env
+.env.*
+!.env.example
+/config.json
+/ui.json
+/config-*.bak
+*.log
+*.tmp
+.idea/
+.vscode/
+Thumbs.db
+.DS_Store
